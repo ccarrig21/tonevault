@@ -4,20 +4,27 @@ import UniformTypeIdentifiers
 @main
 struct ToneVaultApp: App {
     @StateObject private var api = TONE3000()
+    @StateObject private var ampHost = StandaloneAmpHost()
     init() {
         ModelStore.syncLocalToGroup()
         IRStore.syncLocalToGroup()
     }
     var body: some Scene {
         WindowGroup {
-            RootView().environmentObject(api).preferredColorScheme(.dark).tint(Theme.accent)
+            RootView()
+                .environmentObject(api)
+                .environmentObject(ampHost)
+                .preferredColorScheme(.dark)
+                .tint(Theme.accent)
         }
     }
 }
 
 struct RootView: View {
+    @EnvironmentObject var ampHost: StandaloneAmpHost
     var body: some View {
         TabView {
+            StandaloneAmpView(host: ampHost).tabItem { Label("Amp", systemImage: "guitars.fill") }
             BrowseView().tabItem { Label("Browse", systemImage: "magnifyingglass") }
             LibraryView().tabItem { Label("Library", systemImage: "waveform") }
             SettingsView().tabItem { Label("Account", systemImage: "person.crop.circle") }

@@ -74,7 +74,43 @@ enum {
     TVParamDenoiseSmooth = 45,
     TVParamDenoiseMix = 46,
 
-    TVParamCount = 47
+    /* New block enables */
+    TVParamEQOn = 47,
+    TVParamOctOn = 48,
+    TVParamWahOn = 49,
+    TVParamLoFiOn = 50,
+
+    /* 7-Band Graphic EQ */
+    TVParamEQ100 = 51,
+    TVParamEQ200 = 52,
+    TVParamEQ400 = 53,
+    TVParamEQ800 = 54,
+    TVParamEQ1k6 = 55,
+    TVParamEQ3k2 = 56,
+    TVParamEQ6k4 = 57,
+    TVParamEQLvl = 58,
+
+    /* Octave / Pitch Shifter */
+    TVParamOctMode = 59,
+    TVParamOctDry = 60,
+    TVParamOctMix = 61,
+    TVParamOctTone = 62,
+
+    /* Auto-Wah / Envelope Filter */
+    TVParamWahMode = 63,
+    TVParamWahSens = 64,
+    TVParamWahReso = 65,
+    TVParamWahRange = 66,
+    TVParamWahMix = 67,
+
+    /* Lo-Fi / Vintage Tape */
+    TVParamLoFiDrive = 68,
+    TVParamLoFiCrush = 69,
+    TVParamLoFiWobble = 70,
+    TVParamLoFiTone = 71,
+    TVParamLoFiMix = 72,
+
+    TVParamCount = 73
 };
 
 /* Block IDs for chain ordering */
@@ -88,7 +124,11 @@ enum {
     TVBlockDelay = 6,
     TVBlockReverb = 7,
     TVBlockDenoise = 8,
-    TVBlockCount = 9
+    TVBlockEQ = 9,
+    TVBlockOct = 10,
+    TVBlockWah = 11,
+    TVBlockLoFi = 12,
+    TVBlockCount = 13
 };
 
 NAMEngineRef NAMEngineCreate(void);

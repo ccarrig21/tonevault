@@ -162,8 +162,9 @@ final class PluginModel: ObservableObject {
 
 struct PluginView: View {
     @ObservedObject var model: PluginModel
+    var showTitle: Bool = true
     @State private var newPresetName = ""
-    @State private var presetFilter = 0 // 0: All, 1: Electric, 2: Acoustic, 3: Saved
+    @State private var presetFilter = 0 // 0: All, 1: Electric, 2: Acoustic, 3: FX, 4: Saved
     private let cols = [GridItem(.adaptive(minimum: 74), spacing: 8)]
 
     var body: some View {
@@ -184,9 +185,24 @@ struct PluginView: View {
     // MARK: - Top Header
     private var header: some View {
         HStack(spacing: 10) {
-            Text("TONEVAULT")
-                .font(.system(size: 14, weight: .heavy, design: .rounded)).tracking(2.5)
-                .foregroundStyle(Theme.gradient)
+            if showTitle {
+                Text("TONEVAULT")
+                    .font(.system(size: 14, weight: .heavy, design: .rounded)).tracking(2.5)
+                    .foregroundStyle(Theme.gradient)
+            } else {
+                HStack(spacing: 6) {
+                    Text(model.modelName ?? "No Amp")
+                        .font(.system(size: 12, weight: .semibold, design: .rounded))
+                        .foregroundStyle(model.modelName == nil ? Color.secondary : Color.white)
+                        .lineLimit(1)
+                    if let ir = model.irName {
+                        Text("· \(ir)")
+                            .font(.system(size: 11, design: .rounded))
+                            .foregroundStyle(Theme.accent)
+                            .lineLimit(1)
+                    }
+                }
+            }
             Spacer()
             Button { model.open(.presets) } label: {
                 HStack(spacing: 5) {
@@ -324,20 +340,54 @@ struct PluginView: View {
                 denoiseLearnBar
             }
 
-            ScrollView(.vertical, showsIndicators: false) {
-                LazyVGrid(columns: cols, spacing: 10) {
-                    ForEach(blk.knobIndices, id: \.self) { i in
-                        let s = ToneVaultAudioUnit.specs[i]
-                        Knob(label: s.name,
-                             value: Binding(get: { model.values[i] }, set: { model.set(i, $0) }),
-                             range: Double(s.min)...Double(s.max),
-                             def: Double(s.def),
-                             unit: s.unit)
+            if blk == .eq {
+                VStack(spacing: 8) {
+                    HStack {
+                        Text("Double-tap any band to zero")
+                            .font(.system(size: 10, design: .rounded))
+                            .foregroundStyle(Color.secondary)
+                        Spacer()
+                        Button("Flat") {
+                            for idx in blk.knobIndices {
+                                model.set(idx, Double(ToneVaultAudioUnit.specs[idx].def))
+                            }
+                        }
+                        .font(.system(size: 10.5, weight: .semibold, design: .rounded))
+                        .padding(.horizontal, 9).padding(.vertical, 3)
+                        .background(Color.white.opacity(0.08), in: Capsule())
+                        .foregroundStyle(Color.white)
+                        .buttonStyle(.plain)
                     }
+                    HStack(spacing: 4) {
+                        ForEach(blk.knobIndices, id: \.self) { i in
+                            let s = ToneVaultAudioUnit.specs[i]
+                            EQFader(label: i == 58 ? "LVL" : s.name,
+                                    value: Binding(get: { model.values[i] }, set: { model.set(i, $0) }),
+                                    range: Double(s.min)...Double(s.max),
+                                    def: Double(s.def))
+                        }
+                    }
+                    .padding(.horizontal, 4)
+                    .padding(.vertical, 8)
+                    .background(Color.black.opacity(0.24), in: RoundedRectangle(cornerRadius: 12))
                 }
-                .padding(.top, 2)
+                .opacity(on ? 1.0 : 0.45)
+            } else {
+                ScrollView(.vertical, showsIndicators: false) {
+                    LazyVGrid(columns: cols, spacing: 10) {
+                        ForEach(blk.knobIndices, id: \.self) { i in
+                            let s = ToneVaultAudioUnit.specs[i]
+                            Knob(label: s.name,
+                                 value: Binding(get: { model.values[i] }, set: { model.set(i, $0) }),
+                                 range: Double(s.min)...Double(s.max),
+                                 def: Double(s.def),
+                                 unit: s.unit)
+                        }
+                    }
+                    .padding(.top, 2)
+                }
+                .opacity(on ? 1.0 : 0.45)
             }
-            .opacity(on ? 1.0 : 0.45)
         }
         .padding(12)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
@@ -467,6 +517,7 @@ struct PluginView: View {
     private var presetPickerContent: some View {
         let electric = PresetStore.factory.filter { $0.category == "electric" }
         let acoustic = PresetStore.factory.filter { $0.category == "acoustic" }
+        let fx = PresetStore.factory.filter { $0.category == "fx" }
 
         return VStack(spacing: 8) {
             HStack {
@@ -486,11 +537,11 @@ struct PluginView: View {
                 .disabled(newPresetName.trimmingCharacters(in: .whitespaces).isEmpty)
             }
 
-            SegmentBar(options: ["All", "Electric", "Acoustic", "Saved"], selection: $presetFilter)
+            SegmentBar(options: ["All", "Electric", "Acoustic", "FX", "Saved"], selection: $presetFilter)
 
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 6) {
-                    if (presetFilter == 0 || presetFilter == 3) && !model.userPresets.isEmpty {
+                    if (presetFilter == 0 || presetFilter == 4) && !model.userPresets.isEmpty {
                         presetSectionHeader("SAVED RIGS")
                         ForEach(model.userPresets) { p in
                             HStack {
@@ -504,7 +555,7 @@ struct PluginView: View {
                             }
                             .padding(10).background(Theme.card, in: RoundedRectangle(cornerRadius: 10))
                         }
-                    } else if presetFilter == 3 {
+                    } else if presetFilter == 4 {
                         Text("No saved rigs yet. Enter a name above and tap Save.")
                             .font(.footnote).foregroundStyle(Color.secondary)
                             .frame(maxWidth: .infinity).padding()
@@ -521,6 +572,14 @@ struct PluginView: View {
                     if presetFilter == 0 || presetFilter == 2 {
                         presetSectionHeader("ACOUSTIC")
                         ForEach(acoustic) { p in
+                            presetRow(p)
+                                .padding(10).background(Theme.card, in: RoundedRectangle(cornerRadius: 10))
+                        }
+                    }
+
+                    if presetFilter == 0 || presetFilter == 3 {
+                        presetSectionHeader("AMBIENT / FX")
+                        ForEach(fx) { p in
                             presetRow(p)
                                 .padding(10).background(Theme.card, in: RoundedRectangle(cornerRadius: 10))
                         }

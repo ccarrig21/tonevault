@@ -293,7 +293,7 @@ struct Compressor {
 };
 
 // ============================================================================
-// 2x-Oversampled Overdrive / Boost (0: Tube, 1: Klone, 2: Fuzz)
+// 2x-Oversampled Overdrive / Boost (0: Tube, 1: Klone, 2: Fuzz, 3: Dist, 4: Boost)
 // ============================================================================
 struct Overdrive {
     double sr = 48000.0;
@@ -322,9 +322,16 @@ struct Overdrive {
             float clipped = std::clamp(fastTanh(v * 1.4f), -0.65f, 0.65f) * 1.15f;
             float cleanBlend = std::clamp(1.0f - (gain - 1.0f) / 20.0f, 0.15f, 0.65f);
             return x * cleanBlend + clipped * (1.0f - cleanBlend * 0.6f);
-        } else { // Fuzz (high gain biased clip)
+        } else if (mode == 2) { // Fuzz (high gain biased clip)
             float v = x * gain * 2.4f + 0.12f;
             return fastTanh(v * 1.6f) - 0.11f;
+        } else if (mode == 3) { // Dist (tight silicon hard/soft clip)
+            float v = x * gain * 1.55f;
+            float s = (v >= 0.0f) ? fastTanh(v * 1.35f) : fastTanh(v * 1.1f);
+            return std::clamp(s * 1.35f, -0.78f, 0.78f) * 0.92f;
+        } else { // Boost (dynamic FET / treble clean-ish boost)
+            float v = x * gain;
+            return fastTanh(v * 0.72f) * 1.32f;
         }
     }
 
@@ -333,21 +340,26 @@ struct Overdrive {
         lastTone = tonePct;
         lastMode = mode;
         float t = std::clamp(tonePct * 0.01f, 0.0f, 1.0f);
-        double hpFreq = (mode == 0) ? 260.0 : (mode == 1 ? 110.0 : 85.0);
-        double midDb = (mode == 0) ? 5.5 : (mode == 1 ? 2.5 : -2.0);
-        double lpFreq = 900.0 + std::pow(t, 1.7) * 7600.0;
+        double hpFreq = (mode == 0) ? 260.0 : (mode == 1 ? 110.0 : (mode == 2 ? 85.0 : (mode == 3 ? 165.0 : 95.0)));
+        double midDb = (mode == 0) ? 5.5 : (mode == 1 ? 2.5 : (mode == 2 ? -2.0 : (mode == 3 ? 1.8 : 2.8)));
+        double midFreq = (mode == 4) ? 1400.0 : (mode == 3 ? 950.0 : 720.0);
+        double lpFreq = (mode == 4)
+            ? (2200.0 + std::pow(t, 1.3) * 12000.0)
+            : (900.0 + std::pow(t, 1.7) * 7600.0);
         for (int c = 0; c < 2; ++c) {
             preHP[c].set(4, sr, hpFreq, 0.0, 0.707);
-            midBump[c].set(1, sr, 720.0, midDb, 0.8);
+            midBump[c].set(1, sr, midFreq, midDb, 0.8);
             toneLP[c].set(3, sr, lpFreq, 0.0, 0.707);
         }
     }
 
     void process(float *L, float *R, int n, float drivePct, float tonePct, float levelDb, int mode) {
+        mode = std::clamp(mode, 0, 4);
         update(tonePct, mode);
         float d = std::clamp(drivePct * 0.01f, 0.0f, 1.0f);
-        float gain = 1.0f + d * d * 24.0f;
-        float lvl = dbToLin(levelDb) * (mode == 2 ? 0.55f : 0.75f);
+        float gain = (mode == 4) ? (1.0f + d * 4.0f) : (1.0f + d * d * 24.0f);
+        float trim = (mode == 2) ? 0.55f : (mode == 3 ? 0.65f : (mode == 4 ? 0.88f : 0.75f));
+        float lvl = dbToLin(levelDb) * trim;
         float *ch[2] = {L, R};
 
         for (int c = 0; c < 2; ++c) {
@@ -366,13 +378,15 @@ struct Overdrive {
 };
 
 // ============================================================================
-// Stereo Modulation (0: Chorus, 1: Flanger, 2: Tremolo)
+// Stereo Modulation (0: Chorus, 1: Flanger, 2: Tremolo, 3: Phaser, 4: Vibrato, 5: Rotary)
 // ============================================================================
 struct Modulation {
     double sr = 48000.0;
     std::vector<float> bufL, bufR;
     int writePos = 0, mask = 0;
     float phase = 0.0f;
+    float apState[2][4] = {};
+    float phaserFb[2] = {0.0f, 0.0f};
 
     void prepare(double s) {
         sr = s;
@@ -383,6 +397,8 @@ struct Modulation {
         mask = sz - 1;
         writePos = 0;
         phase = 0.0f;
+        std::memset(apState, 0, sizeof(apState));
+        phaserFb[0] = phaserFb[1] = 0.0f;
     }
 
     inline float readFrac(const std::vector<float> &b, float delaySamples) const {
@@ -394,8 +410,26 @@ struct Modulation {
         return y0 + frac * (y1 - y0);
     }
 
+    inline float runPhaser4(int ch, float x, float lfo, float depth) {
+        const float minF = 240.0f;
+        const float maxF = 240.0f + 3200.0f * depth;
+        const float fc = minF + lfo * (maxF - minF);
+        const float t = std::tan(kPi * std::clamp(fc, 60.0f, (float)sr * 0.42f) / (float)sr);
+        const float a = std::clamp((1.0f - t) / (1.0f + t), -0.95f, 0.95f);
+
+        float v = x + phaserFb[ch] * (0.45f * depth);
+        for (int s = 0; s < 4; ++s) {
+            float y = -a * v + apState[ch][s];
+            apState[ch][s] = v + a * y;
+            v = y;
+        }
+        phaserFb[ch] = std::clamp(v, -2.0f, 2.0f);
+        return 0.5f * (x + v); // 50/50 blend yields deep notches at Mix = 100%
+    }
+
     void process(float *L, float *R, int n, int mode, float rateHz, float depthPct, float mixPct) {
         if (bufL.empty()) return;
+        mode = std::clamp(mode, 0, 5);
         const float inc = 2.0f * kPi * std::clamp(rateHz, 0.05f, 12.0f) / (float)sr;
         const float depth = std::clamp(depthPct * 0.01f, 0.0f, 1.0f);
         const float wet = std::clamp(mixPct * 0.01f, 0.0f, 1.0f);
@@ -403,7 +437,7 @@ struct Modulation {
 
         for (int i = 0; i < n; ++i) {
             float lfoL = 0.5f + 0.5f * std::sin(phase);
-            float lfoR = 0.5f + 0.5f * std::sin(phase + kPi * 0.5f); // quadrature stereo
+            float lfoR = 0.5f + 0.5f * std::sin(phase + (mode == 5 ? 2.0943951f : kPi * 0.5f));
             phase += inc;
             if (phase >= 2.0f * kPi) phase -= 2.0f * kPi;
 
@@ -414,16 +448,37 @@ struct Modulation {
                 float gR = 1.0f - depth * (1.0f - (0.5f * lfoL + 0.5f * lfoR));
                 L[i] = inL * dry + (inL * gL) * wet;
                 R[i] = inR * dry + (inR * gR) * wet;
+            } else if (mode == 3) { // 4-Stage Stereo Phaser
+                float pL = runPhaser4(0, inL, lfoL, depth);
+                float pR = runPhaser4(1, inR, lfoR, depth);
+                L[i] = inL * dry + pL * wet;
+                R[i] = inR * dry + pR * wet;
+            } else if (mode == 5) { // Rotary (Leslie doppler + stereo AM swirl)
+                float dMsL = 2.8f + lfoL * (1.9f * depth);
+                float dMsR = 2.8f + lfoR * (1.9f * depth);
+                float wL = readFrac(bufL, dMsL * 0.001f * (float)sr);
+                float wR = readFrac(bufR, dMsR * 0.001f * (float)sr);
+                bufL[writePos] = inL;
+                bufR[writePos] = inR;
+                writePos = (writePos + 1) & mask;
+                float gL = 1.0f - 0.58f * depth * (1.0f - lfoL);
+                float gR = 1.0f - 0.58f * depth * (1.0f - lfoR);
+                L[i] = inL * dry + (wL * gL) * wet;
+                R[i] = inR * dry + (wR * gR) * wet;
             } else {
                 float dMsL, dMsR, fb;
                 if (mode == 0) { // Chorus
                     dMsL = 6.5f + lfoL * (6.5f * depth);
                     dMsR = 6.5f + lfoR * (6.5f * depth);
                     fb = 0.12f;
-                } else { // Flanger
+                } else if (mode == 1) { // Flanger
                     dMsL = 0.6f + lfoL * (4.5f * depth);
                     dMsR = 0.6f + lfoR * (4.5f * depth);
                     fb = 0.48f;
+                } else { // Vibrato (pure pitch warble, no comb feedback)
+                    dMsL = 1.8f + lfoL * (5.2f * depth);
+                    dMsR = 1.8f + lfoR * (5.2f * depth);
+                    fb = 0.0f;
                 }
                 float wL = readFrac(bufL, dMsL * 0.001f * (float)sr);
                 float wR = readFrac(bufR, dMsR * 0.001f * (float)sr);
@@ -438,7 +493,7 @@ struct Modulation {
 };
 
 // ============================================================================
-// Stereo Delay (0: Digital, 1: Tape, 2: Ping-Pong)
+// Stereo Delay (0: Digital, 1: Tape, 2: Ping-Pong, 3: Analog, 4: Slap)
 // ============================================================================
 struct StereoDelay {
     double sr = 48000.0;
@@ -448,6 +503,7 @@ struct StereoDelay {
     float wowPhase = 0.0f;
     Biquad lpL, lpR, hpL, hpR;
     float lastTone = -1.0f;
+    int lastMode = -1;
 
     void prepare(double s) {
         sr = s;
@@ -460,6 +516,7 @@ struct StereoDelay {
         hpL.set(4, sr, 95.0, 0.0, 0.707);
         hpR.set(4, sr, 95.0, 0.0, 0.707);
         lastTone = -1.0f;
+        lastMode = -1;
     }
 
     inline float read(const std::vector<float> &b, float delay) const {
@@ -474,17 +531,23 @@ struct StereoDelay {
 
     void process(float *L, float *R, int n, int mode, float timeMs, float fdbkPct, float toneHz, float mixPct) {
         if (size <= 0) return;
-        if (std::fabs(toneHz - lastTone) > 10.0f) {
-            lastTone = toneHz;
-            lpL.set(3, sr, toneHz, 0.0, 0.707);
-            lpR.set(3, sr, toneHz, 0.0, 0.707);
+        mode = std::clamp(mode, 0, 4);
+        const float effTone = (mode == 3) ? std::min(toneHz, 3200.0f) : toneHz;
+        if (std::fabs(effTone - lastTone) > 10.0f || mode != lastMode) {
+            lastTone = effTone;
+            lastMode = mode;
+            lpL.set(3, sr, effTone, 0.0, 0.707);
+            lpR.set(3, sr, effTone, 0.0, 0.707);
         }
-        const float target = std::clamp(timeMs * 0.001f * (float)sr, 16.0f, (float)(size - 8));
-        const float fb = std::clamp(fdbkPct * 0.01f, 0.0f, 0.94f);
+        const float effMs = (mode == 4) ? std::clamp(timeMs, 40.0f, 220.0f) : timeMs;
+        const float target = std::clamp(effMs * 0.001f * (float)sr, 16.0f, (float)(size - 8));
+        const float fbCap = (mode == 4) ? 0.45f : 0.94f;
+        const float fb = std::clamp(fdbkPct * 0.01f, 0.0f, fbCap);
         const float wet = std::clamp(mixPct * 0.01f, 0.0f, 1.0f);
         const float dry = 1.0f - wet * 0.5f;
         const float sm = 1.0f - std::exp(-1.0f / (0.04f * (float)sr));
-        const float wowInc = 2.0f * kPi * 0.65f / (float)sr;
+        const float wowInc = 2.0f * kPi * (mode == 3 ? 0.48f : 0.65f) / (float)sr;
+        const float stereoOff = (mode == 4) ? (0.014f * (float)sr) : 0.0f;
 
         for (int i = 0; i < n; ++i) {
             smoothSamples += (target - smoothSamples) * sm;
@@ -493,9 +556,13 @@ struct StereoDelay {
                 mod = std::sin(wowPhase) * (0.0014f * (float)sr);
                 wowPhase += wowInc;
                 if (wowPhase >= 2.0f * kPi) wowPhase -= 2.0f * kPi;
+            } else if (mode == 3) { // Analog BBD subtle clock drift
+                mod = std::sin(wowPhase) * (0.00055f * (float)sr);
+                wowPhase += wowInc;
+                if (wowPhase >= 2.0f * kPi) wowPhase -= 2.0f * kPi;
             }
             float dL = std::clamp(smoothSamples + mod, 8.0f, (float)(size - 4));
-            float dR = std::clamp(smoothSamples - mod, 8.0f, (float)(size - 4));
+            float dR = std::clamp(smoothSamples - mod + stereoOff, 8.0f, (float)(size - 4));
 
             float tapL = read(bufL, dL);
             float tapR = read(bufR, dR);
@@ -505,6 +572,9 @@ struct StereoDelay {
             if (mode == 1) {
                 fL = fastTanh(hpL.run(fL) * 1.15f);
                 fR = fastTanh(hpR.run(fR) * 1.15f);
+            } else if (mode == 3) { // BBD compander saturation
+                fL = fastTanh(fL * 1.08f) * 0.94f;
+                fR = fastTanh(fR * 1.08f) * 0.94f;
             }
 
             float inL = L[i], inR = R[i];
@@ -525,7 +595,69 @@ struct StereoDelay {
 };
 
 // ============================================================================
-// 8-Channel Hadamard FDN Stereo Reverb (0: Room, 1: Plate, 2: Hall)
+// Dual-Tap Hann-Windowed Octave Pitch Shifter Helper (used by Octave & Shimmer)
+// ============================================================================
+struct PitchShiftTap {
+    std::vector<float> buf;
+    int mask = 0;
+    int wp = 0;
+    float winSamples = 2304.0f;
+    float minDelay = 16.0f;
+    float phase = 0.0f;
+
+    void prepare(double sr, float windowMs = 48.0f) {
+        winSamples = std::max(128.0f, (float)(sr * windowMs * 0.001));
+        int need = (int)winSamples + 64;
+        int sz = 1;
+        while (sz < need) sz <<= 1;
+        buf.assign(sz, 0.0f);
+        mask = sz - 1;
+        wp = 0;
+        phase = 0.0f;
+    }
+
+    void reset() {
+        std::fill(buf.begin(), buf.end(), 0.0f);
+        wp = 0;
+        phase = 0.0f;
+    }
+
+    inline float readFrac(float delaySamples) const {
+        float rp = (float)wp - delaySamples;
+        int i0 = (int)std::floor(rp);
+        float frac = rp - (float)i0;
+        float y0 = buf[i0 & mask];
+        float y1 = buf[(i0 + 1) & mask];
+        return y0 + frac * (y1 - y0);
+    }
+
+    // up == true -> +1 octave (2x), up == false -> -1 octave (0.5x)
+    inline float processSample(float x, bool up) {
+        if (buf.empty()) return x;
+        buf[wp] = x;
+
+        const float inc = (up ? 1.0f : 0.5f) / winSamples;
+        float p1 = phase;
+        float p2 = phase + 0.5f;
+        if (p2 >= 1.0f) p2 -= 1.0f;
+
+        const float d1 = minDelay + (up ? (1.0f - p1) : p1) * winSamples;
+        const float d2 = minDelay + (up ? (1.0f - p2) : p2) * winSamples;
+
+        const float w1 = 0.5f * (1.0f - std::cos(2.0f * kPi * p1));
+        const float w2 = 1.0f - w1;
+
+        float y = readFrac(d1) * w1 + readFrac(d2) * w2;
+
+        phase += inc;
+        if (phase >= 1.0f) phase -= 1.0f;
+        wp = (wp + 1) & mask;
+        return y;
+    }
+};
+
+// ============================================================================
+// 8-Channel Hadamard FDN Stereo Reverb (0: Room, 1: Plate, 2: Hall, 3: Spring, 4: Shimmer)
 // ============================================================================
 struct FDNReverb {
     static constexpr int M = 8;
@@ -539,6 +671,9 @@ struct FDNReverb {
     // Allpass diffusers for smooth stereo onset
     std::array<std::vector<float>, 4> apBuf;
     std::array<int, 4> apPos{};
+    // Shimmer octave feedback voice
+    PitchShiftTap shimmerTap;
+    float shimmerLP = 0.0f;
 
     void prepare(double s) {
         sr = s;
@@ -554,7 +689,7 @@ struct FDNReverb {
             apPos[i] = 0;
         }
 
-        // Max size for Hall mode
+        // Max size for Hall / Shimmer mode
         static constexpr int maxBase[M] = {1699, 1949, 2237, 2551, 2887, 3253, 3637, 4051};
         for (int i = 0; i < M; ++i) {
             int sz = std::max(64, (int)(maxBase[i] * (sr / 48000.0)) + 16);
@@ -562,23 +697,31 @@ struct FDNReverb {
             pos[i] = 0;
             dampState[i] = 0.0f;
         }
+        shimmerTap.prepare(sr, 52.0f);
+        shimmerLP = 0.0f;
         lastMode = -1;
         setMode(1);
     }
 
     void setMode(int mode) {
+        mode = std::clamp(mode, 0, 4);
         if (mode == lastMode) return;
         lastMode = mode;
-        static constexpr int base[3][M] = {
+        static constexpr int base[5][M] = {
             { 613,  739,  881, 1031, 1187, 1361, 1543, 1733}, // Room
             {1069, 1249, 1451, 1667, 1901, 2143, 2411, 2689}, // Plate
             {1699, 1949, 2237, 2551, 2887, 3253, 3637, 4051}, // Hall
+            { 439,  521,  617,  733,  859,  997, 1153, 1321}, // Spring (bouncy tight tank)
+            {1699, 1949, 2237, 2551, 2887, 3253, 3637, 4051}, // Shimmer (Hall + octave feedback)
         };
-        int m = std::clamp(mode, 0, 2);
         for (int i = 0; i < M; ++i) {
-            int l = std::max(32, (int)(base[m][i] * (sr / 48000.0)));
+            int l = std::max(32, (int)(base[mode][i] * (sr / 48000.0)));
             len[i] = std::min(l, (int)lines[i].size() - 1);
             if (pos[i] >= len[i]) pos[i] = 0;
+        }
+        if (mode != 4) {
+            shimmerTap.reset();
+            shimmerLP = 0.0f;
         }
     }
 
@@ -595,6 +738,7 @@ struct FDNReverb {
 
     void process(float *L, float *R, int n, int mode, float decaySec, float preDelayMs, float dampHz, float mixPct) {
         if (preSize <= 0) return;
+        mode = std::clamp(mode, 0, 4);
         setMode(mode);
 
         const float t60 = std::clamp(decaySec, 0.15f, 10.0f);
@@ -602,10 +746,13 @@ struct FDNReverb {
         const int preSamps = std::clamp((int)(preDelayMs * 0.001f * (float)sr), 1, preSize - 2);
         const float wet = std::clamp(mixPct * 0.01f, 0.0f, 1.0f);
         const float dry = 1.0f - wet * 0.45f;
+        const float apG = (mode == 3) ? 0.72f : 0.55f; // Higher chirp diffusion for Spring drip
+        const float gCap = (mode == 4) ? 0.955f : 0.992f;
+        const float shimDamp = std::exp(-2.0f * kPi * 5200.0f / (float)sr);
 
         float g[M];
         for (int i = 0; i < M; ++i) {
-            g[i] = std::min(0.992f, std::pow(10.0f, -3.0f * (float)len[i] / (t60 * (float)sr)));
+            g[i] = std::min(gCap, std::pow(10.0f, -3.0f * (float)len[i] / (t60 * (float)sr)));
         }
 
         constexpr float invSqrt8 = 0.35355339f;
@@ -619,8 +766,8 @@ struct FDNReverb {
             preR[prePos] = inR;
             if (++prePos >= preSize) prePos = 0;
 
-            float dL = runAP(1, runAP(0, pL));
-            float dR = runAP(3, runAP(2, pR));
+            float dL = runAP(1, runAP(0, pL, apG), apG);
+            float dR = runAP(3, runAP(2, pR, apG), apG);
 
             float x[M];
             for (int k = 0; k < M; ++k) {
@@ -643,18 +790,301 @@ struct FDNReverb {
                 (b0 - b4) * invSqrt8, (b1 - b5) * invSqrt8, (b2 - b6) * invSqrt8, (b3 - b7) * invSqrt8
             };
 
-            const float injL = dL * 0.35f;
-            const float injR = dR * 0.35f;
-            for (int k = 0; k < M; ++k) {
-                lines[k][pos[k]] = h[k] + ((k & 1) ? injR : injL);
-                if (++pos[k] >= len[k]) pos[k] = 0;
-            }
-
             float outL = (x[0] + x[2] - x[4] + x[6]) * 0.55f;
             float outR = (x[1] - x[3] + x[5] + x[7]) * 0.55f;
 
+            float shim = 0.0f;
+            if (mode == 4) {
+                float rawShim = shimmerTap.processSample(0.5f * (outL + outR) + 0.25f * (dL + dR), true);
+                shimmerLP = (1.0f - shimDamp) * rawShim + shimDamp * shimmerLP;
+                shim = fastTanh(shimmerLP * 0.85f) * 0.14f;
+            }
+
+            const float injL = dL * 0.35f + shim;
+            const float injR = dR * 0.35f + shim;
+            for (int k = 0; k < M; ++k) {
+                lines[k][pos[k]] = std::clamp(h[k] + ((k & 1) ? injR : injL), -4.0f, 4.0f);
+                if (++pos[k] >= len[k]) pos[k] = 0;
+            }
+
             L[i] = inL * dry + outL * wet;
             R[i] = inR * dry + outR * wet;
+        }
+    }
+};
+
+// ============================================================================
+// 7-Band Stereo Graphic EQ (100, 200, 400, 800, 1.6k, 3.2k, 6.4k Hz + Level)
+// ============================================================================
+struct GraphicEQ7 {
+    static constexpr int kBands = 7;
+    double sr = 48000.0;
+    Biquad filt[2][kBands];
+    float lastGains[kBands] = {99, 99, 99, 99, 99, 99, 99};
+
+    void prepare(double s) {
+        sr = (s > 1000.0) ? s : 48000.0;
+        for (int c = 0; c < 2; ++c) {
+            for (int b = 0; b < kBands; ++b) filt[c][b].reset();
+        }
+        std::fill(std::begin(lastGains), std::end(lastGains), 99.0f);
+    }
+
+    void process(float *L, float *R, int n, const float gainsDb[kBands], float levelDb) {
+        static constexpr double kFreqs[kBands] = {100.0, 200.0, 400.0, 800.0, 1600.0, 3200.0, 6400.0};
+        for (int b = 0; b < kBands; ++b) {
+            float g = std::clamp(gainsDb[b], -12.0f, 12.0f);
+            if (std::fabs(g - lastGains[b]) > 0.02f) {
+                lastGains[b] = g;
+                for (int c = 0; c < 2; ++c) {
+                    filt[c][b].set(1, sr, kFreqs[b], g, 1.41);
+                }
+            }
+        }
+        const float lvl = dbToLin(std::clamp(levelDb, -12.0f, 12.0f));
+        for (int i = 0; i < n; ++i) {
+            float xL = L[i], xR = R[i];
+            for (int b = 0; b < kBands; ++b) {
+                if (std::fabs(lastGains[b]) > 0.05f) {
+                    xL = filt[0][b].run(xL);
+                    xR = filt[1][b].run(xR);
+                }
+            }
+            L[i] = xL * lvl;
+            R[i] = xR * lvl;
+        }
+    }
+};
+
+// ============================================================================
+// Stereo Octave / Pitch Shifter (0: Sub -1, 1: Oct +1, 2: Dual)
+// ============================================================================
+struct OctaveShifter {
+    double sr = 48000.0;
+    PitchShiftTap subTap[2], upTap[2];
+    Biquad toneLP[2];
+    float lastTone = -1.0f;
+
+    void prepare(double s) {
+        sr = (s > 1000.0) ? s : 48000.0;
+        for (int c = 0; c < 2; ++c) {
+            subTap[c].prepare(sr, 52.0f);
+            upTap[c].prepare(sr, 42.0f);
+            toneLP[c].reset();
+        }
+        lastTone = -1.0f;
+    }
+
+    void process(float *L, float *R, int n, int mode, float dryPct, float octPct, float toneHz) {
+        mode = std::clamp(mode, 0, 2);
+        const float tHz = std::clamp(toneHz, 800.0f, 12000.0f);
+        if (std::fabs(tHz - lastTone) > 15.0f) {
+            lastTone = tHz;
+            for (int c = 0; c < 2; ++c) toneLP[c].set(3, sr, tHz, 0.0, 0.707);
+        }
+        const float dryG = std::clamp(dryPct * 0.01f, 0.0f, 1.0f);
+        const float octG = std::clamp(octPct * 0.01f, 0.0f, 1.0f);
+
+        for (int i = 0; i < n; ++i) {
+            float inL = L[i], inR = R[i];
+            float wetL = 0.0f, wetR = 0.0f;
+            if (mode == 0) { // Sub -1
+                wetL = subTap[0].processSample(inL, false);
+                wetR = subTap[1].processSample(inR, false);
+            } else if (mode == 1) { // Oct +1
+                wetL = upTap[0].processSample(inL, true);
+                wetR = upTap[1].processSample(inR, true);
+            } else { // Dual (-1 & +1)
+                wetL = 0.58f * subTap[0].processSample(inL, false) + 0.52f * upTap[0].processSample(inL, true);
+                wetR = 0.58f * subTap[1].processSample(inR, false) + 0.52f * upTap[1].processSample(inR, true);
+            }
+            wetL = toneLP[0].run(wetL);
+            wetR = toneLP[1].run(wetR);
+            L[i] = inL * dryG + wetL * octG;
+            R[i] = inR * dryG + wetR * octG;
+        }
+    }
+};
+
+// ============================================================================
+// Stereo Auto-Wah / Envelope Filter (0: Env Up, 1: Env Down, 2: LFO Sweep)
+// ============================================================================
+struct AutoWah {
+    double sr = 48000.0;
+    float env = 0.0f;
+    float lfoPhase = 0.0f;
+    float ic1eq[2] = {0.0f, 0.0f};
+    float ic2eq[2] = {0.0f, 0.0f};
+
+    void prepare(double s) {
+        sr = (s > 1000.0) ? s : 48000.0;
+        env = 0.0f;
+        lfoPhase = 0.0f;
+        ic1eq[0] = ic1eq[1] = 0.0f;
+        ic2eq[0] = ic2eq[1] = 0.0f;
+    }
+
+    // Cytomic / trapezoidal ZDF SVF: unconditionally stable at any cutoff & Q
+    inline float runSVF(int ch, float x, float g, float k) {
+        const float a1 = 1.0f / (1.0f + g * (g + k));
+        const float a2 = g * a1;
+        const float a3 = g * a2;
+        const float v3 = x - ic2eq[ch];
+        const float v1 = a1 * ic1eq[ch] + a2 * v3;
+        const float v2 = ic2eq[ch] + a2 * ic1eq[ch] + a3 * v3;
+        ic1eq[ch] = 2.0f * v1 - ic1eq[ch];
+        ic2eq[ch] = 2.0f * v2 - ic2eq[ch];
+        // Blend band-pass (classic quack) with a touch of low-pass (warm bottom end)
+        return v1 * (1.0f + 0.35f * k) + v2 * 0.25f;
+    }
+
+    void process(float *L, float *R, int n, int mode, float sensPct, float resoPct, float rangePct, float mixPct) {
+        mode = std::clamp(mode, 0, 2);
+        const float sens = std::clamp(sensPct * 0.01f, 0.0f, 1.0f);
+        const float reso = std::clamp(resoPct * 0.01f, 0.1f, 0.95f);
+        const float range = std::clamp(rangePct * 0.01f, 0.0f, 1.0f);
+        const float wet = std::clamp(mixPct * 0.01f, 0.0f, 1.0f);
+        const float dry = 1.0f - wet;
+
+        const float k = 2.0f - 1.72f * reso; // 1.83 (gentle) down to 0.36 (vocal quack)
+        const float atk = std::exp(-1.0f / (0.005f * (float)sr));
+        const float rel = std::exp(-1.0f / (0.085f * (float)sr));
+        const float lfoRateHz = 0.2f + sens * 5.8f;
+        const float lfoInc = 2.0f * kPi * lfoRateHz / (float)sr;
+        const float fMin = 220.0f;
+        const float fMax = fMin + range * 3800.0f;
+        const float envScale = 1.5f + sens * 14.0f;
+
+        for (int i = 0; i < n; ++i) {
+            float inL = L[i], inR = R[i];
+            float mod = 0.0f;
+            if (mode == 2) {
+                mod = 0.5f + 0.5f * std::sin(lfoPhase);
+                lfoPhase += lfoInc;
+                if (lfoPhase >= 2.0f * kPi) lfoPhase -= 2.0f * kPi;
+            } else {
+                float a = std::max(std::fabs(inL), std::fabs(inR));
+                env = (a > env) ? (atk * env + (1.0f - atk) * a) : (rel * env + (1.0f - rel) * a);
+                float e = std::clamp(env * envScale, 0.0f, 1.0f);
+                mod = (mode == 0) ? e : (1.0f - e);
+            }
+            // Exponential frequency sweep feels natural to guitarists
+            float fc = fMin * std::pow(fMax / fMin, mod);
+            fc = std::clamp(fc, 80.0f, (float)sr * 0.42f);
+            float g = std::tan(kPi * fc / (float)sr);
+
+            float yL = std::clamp(runSVF(0, inL, g, k), -3.0f, 3.0f);
+            float yR = std::clamp(runSVF(1, inR, g, k), -3.0f, 3.0f);
+            L[i] = inL * dry + yL * wet;
+            R[i] = inR * dry + yR * wet;
+        }
+    }
+};
+
+// ============================================================================
+// Lo-Fi / Vintage Tape (saturation, sample-rate/bit crush, wobble, tone)
+// ============================================================================
+struct LoFiTape {
+    double sr = 48000.0;
+    std::vector<float> bufL, bufR;
+    int wp = 0, mask = 0;
+    float p1 = 0.0f, p2 = 0.0f;
+    float holdCnt = 0.0f;
+    float holdL = 0.0f, holdR = 0.0f;
+    Biquad lp[2], hp[2];
+    float lastTone = -1.0f;
+    float lastCrush = -1.0f;
+
+    void prepare(double s) {
+        sr = (s > 1000.0) ? s : 48000.0;
+        int sz = 1;
+        while (sz < (int)(sr * 0.05) + 16) sz <<= 1;
+        bufL.assign(sz, 0.0f);
+        bufR.assign(sz, 0.0f);
+        mask = sz - 1;
+        wp = 0;
+        p1 = p2 = 0.0f;
+        holdCnt = 0.0f;
+        holdL = holdR = 0.0f;
+        for (int c = 0; c < 2; ++c) { lp[c].reset(); hp[c].reset(); }
+        lastTone = -1.0f;
+        lastCrush = -1.0f;
+    }
+
+    inline float readFrac(const std::vector<float> &b, float d) const {
+        float rp = (float)wp - d;
+        int i0 = (int)std::floor(rp);
+        float f = rp - (float)i0;
+        return b[i0 & mask] + f * (b[(i0 + 1) & mask] - b[i0 & mask]);
+    }
+
+    void process(float *L, float *R, int n, float drivePct, float crushPct, float wobblePct, float toneHz, float mixPct) {
+        if (bufL.empty()) return;
+        const float drive = std::clamp(drivePct * 0.01f, 0.0f, 1.0f);
+        const float crush = std::clamp(crushPct * 0.01f, 0.0f, 1.0f);
+        const float wobble = std::clamp(wobblePct * 0.01f, 0.0f, 1.0f);
+        const float tHz = std::clamp(toneHz, 600.0f, 12000.0f);
+        const float wet = std::clamp(mixPct * 0.01f, 0.0f, 1.0f);
+        const float dry = 1.0f - wet;
+
+        if (std::fabs(tHz - lastTone) > 15.0f || std::fabs(crush - lastCrush) > 0.02f) {
+            lastTone = tHz;
+            lastCrush = crush;
+            const double hpFreq = 45.0 + crush * 220.0;
+            for (int c = 0; c < 2; ++c) {
+                lp[c].set(3, sr, tHz, 0.0, 0.707);
+                hp[c].set(4, sr, hpFreq, 0.0, 0.707);
+            }
+        }
+
+        const float satG = 1.0f + drive * 6.0f;
+        const float satTrim = 1.0f / (1.0f + drive * 0.55f);
+        // Sample rate hold factor (1x .. 16x) and bit quantization (16-bit down to ~3.5-bit)
+        const float srFactor = 1.0f + crush * crush * 15.0f;
+        const float bits = 16.0f - crush * 12.2f;
+        const float levels = std::pow(2.0f, bits);
+        const float inc1 = 2.0f * kPi * 0.72f / (float)sr;
+        const float inc2 = 2.0f * kPi * 3.15f / (float)sr;
+        const float baseD = 0.008f * (float)sr;
+        const float wobDepth = wobble * 0.0042f * (float)sr;
+
+        for (int i = 0; i < n; ++i) {
+            float inL = L[i], inR = R[i];
+            bufL[wp] = inL;
+            bufR[wp] = inR;
+
+            // Dual slow wow + fast flutter modulation for organic cassette drift
+            float modL = (std::sin(p1) * 0.75f + std::sin(p2) * 0.25f) * wobDepth;
+            float modR = (std::sin(p1 + 0.55f) * 0.75f + std::sin(p2 + 1.1f) * 0.25f) * wobDepth;
+            p1 += inc1; if (p1 >= 2.0f * kPi) p1 -= 2.0f * kPi;
+            p2 += inc2; if (p2 >= 2.0f * kPi) p2 -= 2.0f * kPi;
+
+            float xL = readFrac(bufL, std::clamp(baseD + modL, 2.0f, (float)mask - 4.0f));
+            float xR = readFrac(bufR, std::clamp(baseD + modR, 2.0f, (float)mask - 4.0f));
+            wp = (wp + 1) & mask;
+
+            // Warm asymmetric tape saturation
+            xL = fastTanh(xL * satG + 0.04f * drive) * satTrim;
+            xR = fastTanh(xR * satG + 0.04f * drive) * satTrim;
+
+            // Sample-rate & bit crush (only active when crush > 0.5%)
+            if (crush > 0.005f) {
+                holdCnt += 1.0f;
+                if (holdCnt >= srFactor) {
+                    holdCnt -= srFactor;
+                    holdL = std::round(xL * levels) / levels;
+                    holdR = std::round(xR * levels) / levels;
+                }
+                xL = holdL;
+                xR = holdR;
+            }
+
+            // Band-limiting tone filters
+            xL = lp[0].run(hp[0].run(xL));
+            xR = lp[1].run(hp[1].run(xR));
+
+            L[i] = inL * dry + xL * wet;
+            R[i] = inR * dry + xR * wet;
         }
     }
 };

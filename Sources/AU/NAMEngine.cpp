@@ -19,7 +19,7 @@ namespace {
 static constexpr int kEnableParam[TVBlockCount] = {
     TVParamGateOn, TVParamCompOn, TVParamDriveOn, TVParamAmpOn,
     TVParamCabOn, TVParamModOn, TVParamDelayOn, TVParamReverbOn,
-    TVParamDenoiseOn
+    TVParamDenoiseOn, TVParamEQOn, TVParamOctOn, TVParamWahOn, TVParamLoFiOn
 };
 
 inline uint64_t packOrder(const int *order) {
@@ -46,8 +46,8 @@ struct Engine {
     std::atomic<float> p[TVParamCount];
     std::atomic<bool> eqDirty{true};
     std::atomic<bool> cabDirty{true};
-    // Default order: Denoise(8), Gate(0), Comp(1), Drive(2), Amp(3), Cab(4), Mod(5), Delay(6), Reverb(7)
-    std::atomic<uint64_t> chainOrder{0x765432108ULL};
+    // Default order: Denoise(8), Gate(0), Comp(1), Oct(10), Wah(11), Drive(2), Amp(3), Cab(4), EQ(9), Mod(5), LoFi(12), Delay(6), Reverb(7)
+    std::atomic<uint64_t> chainOrder{0x76C59432BA108ULL};
 
     // DSP units
     tv::Biquad eqLo, eqMid, eqHi;
@@ -60,9 +60,13 @@ struct Engine {
     tv::Modulation mod;
     tv::StereoDelay delay;
     tv::FDNReverb reverb;
+    tv::GraphicEQ7 geq;
+    tv::OctaveShifter oct;
+    tv::AutoWah wah;
+    tv::LoFiTape lofi;
 
     // Clickless per-block bypass smoothing
-    std::array<float, TVBlockCount> blkSmooth{1, 0, 0, 1, 1, 0, 0, 0, 0};
+    std::array<float, TVBlockCount> blkSmooth{1, 0, 0, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0};
 
     Engine() {
         const float defs[TVParamCount] = {
@@ -75,7 +79,12 @@ struct Engine {
             0, 1.2f, 50, 45,                       // 28..31 mod
             1, 360, 38, 4200, 28,                  // 32..36 delay
             1, 2.2f, 20, 6500, 25,                 // 37..41 reverb
-            0, 24, 3, 45, 100                      // 42..46 denoise
+            0, 24, 3, 45, 100,                     // 42..46 denoise
+            0, 0, 0, 0,                            // 47..50 new enables
+            0, 0, 0, 0, 0, 0, 0, 0,                // 51..58 7-band EQ + level
+            0, 100, 50, 5500,                      // 59..62 octave
+            0, 55, 65, 70, 80,                     // 63..67 auto-wah
+            25, 0, 35, 5200, 60                    // 68..72 lo-fi tape
         };
         for (int i = 0; i < TVParamCount; ++i) p[i].store(defs[i], std::memory_order_relaxed);
     }
@@ -181,6 +190,10 @@ void NAMEnginePrepare(NAMEngineRef r, double sr, int maxFrames) {
     e->mod.prepare(e->sr);
     e->delay.prepare(e->sr);
     e->reverb.prepare(e->sr);
+    e->geq.prepare(e->sr);
+    e->oct.prepare(e->sr);
+    e->wah.prepare(e->sr);
+    e->lofi.prepare(e->sr);
 
     e->eqDirty = true;
     e->cabDirty = true;
@@ -383,6 +396,43 @@ void NAMEngineProcess(NAMEngineRef r, const float *in, float *oL, float *oR, int
                     e->p[TVParamRevPreDly].load(std::memory_order_relaxed),
                     e->p[TVParamRevDamp].load(std::memory_order_relaxed),
                     e->p[TVParamRevMix].load(std::memory_order_relaxed));
+                break;
+            case TVBlockEQ: {
+                float gains[tv::GraphicEQ7::kBands] = {
+                    e->p[TVParamEQ100].load(std::memory_order_relaxed),
+                    e->p[TVParamEQ200].load(std::memory_order_relaxed),
+                    e->p[TVParamEQ400].load(std::memory_order_relaxed),
+                    e->p[TVParamEQ800].load(std::memory_order_relaxed),
+                    e->p[TVParamEQ1k6].load(std::memory_order_relaxed),
+                    e->p[TVParamEQ3k2].load(std::memory_order_relaxed),
+                    e->p[TVParamEQ6k4].load(std::memory_order_relaxed)
+                };
+                e->geq.process(L, R, n, gains,
+                    e->p[TVParamEQLvl].load(std::memory_order_relaxed));
+                break;
+            }
+            case TVBlockOct:
+                e->oct.process(L, R, n,
+                    (int)std::lround(e->p[TVParamOctMode].load(std::memory_order_relaxed)),
+                    e->p[TVParamOctDry].load(std::memory_order_relaxed),
+                    e->p[TVParamOctMix].load(std::memory_order_relaxed),
+                    e->p[TVParamOctTone].load(std::memory_order_relaxed));
+                break;
+            case TVBlockWah:
+                e->wah.process(L, R, n,
+                    (int)std::lround(e->p[TVParamWahMode].load(std::memory_order_relaxed)),
+                    e->p[TVParamWahSens].load(std::memory_order_relaxed),
+                    e->p[TVParamWahReso].load(std::memory_order_relaxed),
+                    e->p[TVParamWahRange].load(std::memory_order_relaxed),
+                    e->p[TVParamWahMix].load(std::memory_order_relaxed));
+                break;
+            case TVBlockLoFi:
+                e->lofi.process(L, R, n,
+                    e->p[TVParamLoFiDrive].load(std::memory_order_relaxed),
+                    e->p[TVParamLoFiCrush].load(std::memory_order_relaxed),
+                    e->p[TVParamLoFiWobble].load(std::memory_order_relaxed),
+                    e->p[TVParamLoFiTone].load(std::memory_order_relaxed),
+                    e->p[TVParamLoFiMix].load(std::memory_order_relaxed));
                 break;
         }
 

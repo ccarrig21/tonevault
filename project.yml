@@ -14,12 +14,30 @@ targets:
   ToneVault:
     type: application
     platform: iOS
-    sources: [Sources/App, Sources/Shared]
+    sources:
+      - Sources/App
+      - Sources/Shared
+      - path: Sources/AU
+        excludes:
+          - AudioUnitViewController.swift
+          - Info.plist
+      - Vendor/NeuralAmpModelerCore/NAM
     dependencies:
       - target: ToneVaultAU
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.thund.tonevault
+        SWIFT_OBJC_BRIDGING_HEADER: Sources/AU/Bridging.h
+        CLANG_CXX_LANGUAGE_STANDARD: gnu++17
+        GCC_WARN_INHIBIT_ALL_WARNINGS: YES
+        HEADER_SEARCH_PATHS:
+          - $(SRCROOT)/Vendor/NeuralAmpModelerCore
+          - $(SRCROOT)/Vendor/NeuralAmpModelerCore/Dependencies
+          - $(SRCROOT)/Vendor/NeuralAmpModelerCore/Dependencies/eigen
+          - $(SRCROOT)/Vendor/NeuralAmpModelerCore/Dependencies/nlohmann
+      configs:
+        Release:
+          GCC_OPTIMIZATION_LEVEL: "3"
     entitlements:
       path: Entitlements/App.entitlements
       properties:
@@ -31,6 +49,8 @@ targets:
         UILaunchScreen: {}
         UIFileSharingEnabled: true
         LSSupportsOpeningDocumentsInPlace: true
+        NSMicrophoneUsageDescription: ToneVault uses audio input to process your guitar in real time through amp models and effects.
+        UIBackgroundModes: [audio]
         UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait, UIInterfaceOrientationLandscapeLeft, UIInterfaceOrientationLandscapeRight]
         CFBundleURLTypes:
           - CFBundleURLName: tone3000.callback

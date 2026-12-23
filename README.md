@@ -2,10 +2,9 @@
 
 iOS AUv3 neural amp modeler (NAM) with a built-in TONE3000 browser.
 
-- **ToneVault app**: sign in to TONE3000, search, download `.nam` captures.
-- **ToneVault AUv3 plugin**: load in GarageBand, AUM, Loopy Pro, etc. Input, gate, 3-band EQ, output.
-- Models are shared through an App Group. If your sideloader strips it, the plugin's **Import…** button
-  loads `.nam` files straight from Files.
+- **ToneVault app**: play live through the full amp & pedalboard rig standalone (no AUv3 host required), or sign in to TONE3000 to search and download `.nam` captures.
+- **ToneVault AUv3 plugin**: load in GarageBand, AUM, Loopy Pro, etc. Includes Spectral Denoiser, Noise Gate, Compressor, Octave (-1/+1/Dual), Auto-Wah, Overdrive (Tube/Klone/Fuzz/Dist/Boost), NAM Amp, Cab IR, 7-Band Graphic EQ, Modulation (Chorus/Flanger/Tremolo/Phaser/Vibrato/Rotary), Lo-Fi Tape, Stereo Delay (Digital/Tape/Ping-Pong/Analog/Slap), Stereo Reverb (Room/Plate/Hall/Spring/Shimmer), and 41 factory presets.
+- Models and IRs are shared through an App Group. If your sideloader strips it, the **Import…** button loads `.nam` and `.wav` files straight from Files.
 
 ## First-time setup
 ```bash

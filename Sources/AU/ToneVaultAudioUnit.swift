@@ -13,7 +13,7 @@ struct ParamSpec {
 }
 
 enum EffectBlock: Int, CaseIterable, Identifiable {
-    case gate = 0, comp, drive, amp, cab, mod, delay, reverb, denoise
+    case gate = 0, comp, drive, amp, cab, mod, delay, reverb, denoise, eq, oct, wah, lofi
     var id: Int { rawValue }
 
     var shortName: String {
@@ -21,10 +21,14 @@ enum EffectBlock: Int, CaseIterable, Identifiable {
         case .denoise: return "DNS"
         case .gate: return "GATE"
         case .comp: return "COMP"
+        case .oct: return "OCT"
+        case .wah: return "WAH"
         case .drive: return "DRIVE"
         case .amp: return "AMP"
         case .cab: return "CAB"
+        case .eq: return "EQ"
         case .mod: return "MOD"
+        case .lofi: return "LOFI"
         case .delay: return "DLY"
         case .reverb: return "REV"
         }
@@ -35,10 +39,14 @@ enum EffectBlock: Int, CaseIterable, Identifiable {
         case .denoise: return "Spectral Denoiser"
         case .gate: return "Noise Gate"
         case .comp: return "Compressor"
+        case .oct: return "Octave"
+        case .wah: return "Auto-Wah"
         case .drive: return "Overdrive"
         case .amp: return "NAM Amp"
         case .cab: return "Cab IR"
+        case .eq: return "7-Band EQ"
         case .mod: return "Modulation"
+        case .lofi: return "Lo-Fi Tape"
         case .delay: return "Stereo Delay"
         case .reverb: return "Stereo Reverb"
         }
@@ -49,10 +57,14 @@ enum EffectBlock: Int, CaseIterable, Identifiable {
         case .denoise: return "wand.and.stars"
         case .gate: return "door.left.hand.closed"
         case .comp: return "arrow.down.right.and.arrow.up.left"
+        case .oct: return "arrow.up.arrow.down"
+        case .wah: return "waveform.path.ecg"
         case .drive: return "flame.fill"
         case .amp: return "waveform"
         case .cab: return "hifispeaker.fill"
+        case .eq: return "slider.vertical.3"
         case .mod: return "wind"
+        case .lofi: return "cassette"
         case .delay: return "repeat"
         case .reverb: return "sparkles"
         }
@@ -61,6 +73,10 @@ enum EffectBlock: Int, CaseIterable, Identifiable {
     var enableParamIndex: Int {
         switch self {
         case .denoise: return 42
+        case .eq: return 47
+        case .oct: return 48
+        case .wah: return 49
+        case .lofi: return 50
         default: return 6 + rawValue
         }
     }
@@ -70,10 +86,14 @@ enum EffectBlock: Int, CaseIterable, Identifiable {
         case .denoise: return [43, 44, 45, 46]
         case .gate:    return [1, 14]
         case .comp:    return [15, 16, 17, 18, 19, 20]
+        case .oct:     return [60, 61, 62]
+        case .wah:     return [64, 65, 66, 67]
         case .drive:   return [21, 22, 23]
         case .amp:     return [0, 2, 3, 4, 5]
         case .cab:     return [25, 26, 27]
+        case .eq:      return [51, 52, 53, 54, 55, 56, 57, 58]
         case .mod:     return [29, 30, 31]
+        case .lofi:    return [68, 69, 70, 71, 72]
         case .delay:   return [33, 34, 35, 36]
         case .reverb:  return [38, 39, 40, 41]
         }
@@ -85,16 +105,20 @@ enum EffectBlock: Int, CaseIterable, Identifiable {
         case .mod:    return 28
         case .delay:  return 32
         case .reverb: return 37
+        case .oct:    return 59
+        case .wah:    return 63
         default:      return nil
         }
     }
 
     var modeOptions: [String] {
         switch self {
-        case .drive:  return ["Tube", "Klone", "Fuzz"]
-        case .mod:    return ["Chorus", "Flanger", "Tremolo"]
-        case .delay:  return ["Digital", "Tape", "Ping-Pong"]
-        case .reverb: return ["Room", "Plate", "Hall"]
+        case .drive:  return ["Tube", "Klone", "Fuzz", "Dist", "Boost"]
+        case .mod:    return ["Chorus", "Flanger", "Tremolo", "Phaser", "Vibrato", "Rotary"]
+        case .delay:  return ["Digital", "Tape", "Ping-Pong", "Analog", "Slap"]
+        case .reverb: return ["Room", "Plate", "Hall", "Spring", "Shimmer"]
+        case .oct:    return ["Sub -1", "Oct +1", "Dual"]
+        case .wah:    return ["Env Up", "Env Down", "LFO"]
         default:      return []
         }
     }
@@ -102,6 +126,7 @@ enum EffectBlock: Int, CaseIterable, Identifiable {
 
 public final class ToneVaultAudioUnit: AUAudioUnit {
     static let noiseBinCount = 129
+    static let defaultChainOrder: [Int] = [8, 0, 1, 10, 11, 2, 3, 4, 9, 5, 12, 6, 7]
 
     static let specs: [ParamSpec] = [
         // 0..5 Legacy core
@@ -133,24 +158,24 @@ public final class ToneVaultAudioUnit: AUAudioUnit {
         .init(name: "Drive", min: 0, max: 100, def: 45, unit: "%"),
         .init(name: "Tone", min: 0, max: 100, def: 55, unit: "%"),
         .init(name: "Level", min: -12, max: 18, def: 0, unit: "dB"),
-        .init(name: "Drive Mode", min: 0, max: 2, def: 0, unit: ""),
+        .init(name: "Drive Mode", min: 0, max: 4, def: 0, unit: ""),
         // 25..27 Cab IR
         .init(name: "Lo-Cut", min: 20, max: 400, def: 80, unit: "Hz"),
         .init(name: "Hi-Cut", min: 2000, max: 18000, def: 9500, unit: "Hz"),
         .init(name: "Level", min: -18, max: 12, def: 0, unit: "dB"),
         // 28..31 Modulation
-        .init(name: "Mod Mode", min: 0, max: 2, def: 0, unit: ""),
+        .init(name: "Mod Mode", min: 0, max: 5, def: 0, unit: ""),
         .init(name: "Rate", min: 0.1, max: 8.0, def: 1.2, unit: "Hz"),
         .init(name: "Depth", min: 0, max: 100, def: 50, unit: "%"),
         .init(name: "Mix", min: 0, max: 100, def: 45, unit: "%"),
         // 32..36 Delay
-        .init(name: "Delay Mode", min: 0, max: 2, def: 1, unit: ""),
+        .init(name: "Delay Mode", min: 0, max: 4, def: 1, unit: ""),
         .init(name: "Time", min: 20, max: 1200, def: 360, unit: "ms"),
         .init(name: "Feedback", min: 0, max: 92, def: 38, unit: "%"),
         .init(name: "Tone", min: 500, max: 12000, def: 4200, unit: "Hz"),
         .init(name: "Mix", min: 0, max: 100, def: 28, unit: "%"),
         // 37..41 Reverb
-        .init(name: "Rev Mode", min: 0, max: 2, def: 1, unit: ""),
+        .init(name: "Rev Mode", min: 0, max: 4, def: 1, unit: ""),
         .init(name: "Decay", min: 0.2, max: 8.0, def: 2.2, unit: "s"),
         .init(name: "Pre-Delay", min: 0, max: 120, def: 20, unit: "ms"),
         .init(name: "Damping", min: 1000, max: 14000, def: 6500, unit: "Hz"),
@@ -161,6 +186,37 @@ public final class ToneVaultAudioUnit: AUAudioUnit {
         .init(name: "Sensitivity", min: -12, max: 18, def: 3, unit: "dB"),
         .init(name: "Smooth", min: 0, max: 100, def: 45, unit: "%"),
         .init(name: "Mix", min: 0, max: 100, def: 100, unit: "%"),
+        // 47..50 New block enables
+        .init(name: "EQ On", min: 0, max: 1, def: 0, unit: ""),
+        .init(name: "Octave On", min: 0, max: 1, def: 0, unit: ""),
+        .init(name: "Auto-Wah On", min: 0, max: 1, def: 0, unit: ""),
+        .init(name: "Lo-Fi On", min: 0, max: 1, def: 0, unit: ""),
+        // 51..58 7-Band Graphic EQ
+        .init(name: "100", min: -12, max: 12, def: 0, unit: "dB"),
+        .init(name: "200", min: -12, max: 12, def: 0, unit: "dB"),
+        .init(name: "400", min: -12, max: 12, def: 0, unit: "dB"),
+        .init(name: "800", min: -12, max: 12, def: 0, unit: "dB"),
+        .init(name: "1.6k", min: -12, max: 12, def: 0, unit: "dB"),
+        .init(name: "3.2k", min: -12, max: 12, def: 0, unit: "dB"),
+        .init(name: "6.4k", min: -12, max: 12, def: 0, unit: "dB"),
+        .init(name: "Level", min: -12, max: 12, def: 0, unit: "dB"),
+        // 59..62 Octave / Pitch Shifter
+        .init(name: "Oct Mode", min: 0, max: 2, def: 0, unit: ""),
+        .init(name: "Dry", min: 0, max: 100, def: 100, unit: "%"),
+        .init(name: "Octave", min: 0, max: 100, def: 50, unit: "%"),
+        .init(name: "Tone", min: 800, max: 12000, def: 5500, unit: "Hz"),
+        // 63..67 Auto-Wah / Envelope Filter
+        .init(name: "Wah Mode", min: 0, max: 2, def: 0, unit: ""),
+        .init(name: "Sens/Rate", min: 0, max: 100, def: 55, unit: "%"),
+        .init(name: "Reso", min: 10, max: 95, def: 65, unit: "%"),
+        .init(name: "Range", min: 0, max: 100, def: 70, unit: "%"),
+        .init(name: "Mix", min: 0, max: 100, def: 80, unit: "%"),
+        // 68..72 Lo-Fi / Vintage Tape
+        .init(name: "Drive", min: 0, max: 100, def: 25, unit: "%"),
+        .init(name: "Crush", min: 0, max: 100, def: 0, unit: "%"),
+        .init(name: "Wobble", min: 0, max: 100, def: 35, unit: "%"),
+        .init(name: "Tone", min: 600, max: 12000, def: 5200, unit: "Hz"),
+        .init(name: "Mix", min: 0, max: 100, def: 60, unit: "%"),
     ]
 
     private let engine: NAMEngineRef = NAMEngineCreate()
@@ -174,10 +230,15 @@ public final class ToneVaultAudioUnit: AUAudioUnit {
     private var activeSampleRate: Double = 48000.0
     private var loadedIRURL: URL?
 
+    // Lightweight metering & input channel select for standalone host
+    var inputChannel: Int = 0
+    private(set) var inputPeak: Float = 0
+    private(set) var outputPeak: Float = 0
+
     private(set) var modelName: String?
     private(set) var irName: String?
     private(set) var presetName: String = "Default"
-    private(set) var chainOrder: [Int] = [8, 0, 1, 2, 3, 4, 5, 6, 7]
+    private(set) var chainOrder: [Int] = ToneVaultAudioUnit.defaultChainOrder
 
     public override init(componentDescription: AudioComponentDescription,
                          options: AudioComponentInstantiationOptions = []) throws {
@@ -203,7 +264,11 @@ public final class ToneVaultAudioUnit: AUAudioUnit {
         tree = AUParameterTree.createTree(withChildren: params)
         tree.implementorValueObserver = { p, v in NAMEngineSetParam(eng, Int32(p.address), v) }
         parameterTree = tree
-        maximumFramesToRender = 1024
+        let initOrder = Self.defaultChainOrder.map { Int32($0) }
+        initOrder.withUnsafeBufferPointer { ptr in
+            NAMEngineSetChainOrder(eng, ptr.baseAddress, Int32(ptr.count))
+        }
+        maximumFramesToRender = 4096
     }
 
     deinit { NAMEngineDestroy(engine) }
@@ -227,6 +292,7 @@ public final class ToneVaultAudioUnit: AUAudioUnit {
     public override func deallocateRenderResources() {
         super.deallocateRenderResources()
         inScratch = nil; outScratch = nil
+        inputPeak = 0; outputPeak = 0
     }
 
     public override var internalRenderBlock: AUInternalRenderBlock {
@@ -234,6 +300,9 @@ public final class ToneVaultAudioUnit: AUAudioUnit {
         return { [unowned self] flags, ts, frames, _, outList, _, pull in
             guard let pull, let inBuf = self.inScratch, let outBuf = self.outScratch else {
                 return kAudioUnitErr_Uninitialized
+            }
+            guard frames <= inBuf.frameCapacity, frames <= outBuf.frameCapacity else {
+                return kAudioUnitErr_TooManyFramesToProcess
             }
             let bytes = frames * 4
             let inABL = inBuf.mutableAudioBufferList
@@ -248,11 +317,26 @@ public final class ToneVaultAudioUnit: AUAudioUnit {
                 out[i].mDataByteSize = bytes
                 if out[i].mData == nil, i < spare.count { out[i].mData = spare[i].mData }
             }
+            let chIdx = (self.inputChannel >= 0 && self.inputChannel < inList.count) ? self.inputChannel : 0
             guard out.count > 0, inList.count > 0,
-                  let inp = inList[0].mData?.assumingMemoryBound(to: Float.self),
+                  let inp = inList[chIdx].mData?.assumingMemoryBound(to: Float.self),
                   let l = out[0].mData?.assumingMemoryBound(to: Float.self) else { return noErr }
             let r = out.count > 1 ? (out[1].mData?.assumingMemoryBound(to: Float.self) ?? l) : l
+
+            let n = Int(frames)
+            var inMax: Float = 0
+            for i in 0..<n {
+                let a = abs(inp[i])
+                if a > inMax { inMax = a }
+            }
             NAMEngineProcess(eng, inp, l, r, Int32(frames))
+            var outMax: Float = 0
+            for i in 0..<n {
+                let a = max(abs(l[i]), abs(r[i]))
+                if a > outMax { outMax = a }
+            }
+            self.inputPeak = max(inMax, self.inputPeak * 0.85)
+            self.outputPeak = max(outMax, self.outputPeak * 0.85)
             return noErr
         }
     }
@@ -348,13 +432,33 @@ public final class ToneVaultAudioUnit: AUAudioUnit {
 
     // MARK: - Chain Order & Presets
     func setChainOrder(_ order: [Int]) {
-        var normalized = order
-        let count = EffectBlock.allCases.count
-        // Auto-migrate older 8-block presets by prepending Denoise (8)
-        if normalized.count == count - 1 && !normalized.contains(EffectBlock.denoise.rawValue) {
-            normalized.insert(EffectBlock.denoise.rawValue, at: 0)
+        let valid = Set(EffectBlock.allCases.map(\.rawValue))
+        var normalized: [Int] = []
+        var seen = Set<Int>()
+        for id in order where valid.contains(id) && seen.insert(id).inserted {
+            normalized.append(id)
         }
-        guard normalized.count == count, Set(normalized).count == count else { return }
+        // Auto-migrate older 8- or 9-block presets by inserting any missing blocks in default slots
+        let defaults: [(id: Int, anchorAfter: Int?)] = [
+            (EffectBlock.denoise.rawValue, nil),
+            (EffectBlock.oct.rawValue, EffectBlock.comp.rawValue),
+            (EffectBlock.wah.rawValue, EffectBlock.oct.rawValue),
+            (EffectBlock.eq.rawValue, EffectBlock.cab.rawValue),
+            (EffectBlock.lofi.rawValue, EffectBlock.mod.rawValue),
+        ]
+        for item in defaults where !seen.contains(item.id) {
+            if let after = item.anchorAfter, let idx = normalized.firstIndex(of: after) {
+                normalized.insert(item.id, at: idx + 1)
+            } else {
+                normalized.insert(item.id, at: item.anchorAfter == nil ? 0 : normalized.count)
+            }
+            seen.insert(item.id)
+        }
+        for id in Self.defaultChainOrder where !seen.contains(id) {
+            normalized.append(id)
+            seen.insert(id)
+        }
+        guard normalized.count == EffectBlock.allCases.count else { return }
         chainOrder = normalized
         let cOrder = normalized.map { Int32($0) }
         cOrder.withUnsafeBufferPointer { ptr in
@@ -386,6 +490,24 @@ public final class ToneVaultAudioUnit: AUAudioUnit {
                          chainOrder: chainOrder, params: map, modelName: modelName, irName: irName)
     }
 
+    func exportNoiseProfile() -> Data? {
+        var bins = [Float](repeating: 0, count: Self.noiseBinCount)
+        let got = bins.withUnsafeMutableBufferPointer { ptr in
+            Int(NAMEngineGetNoiseProfile(engine, ptr.baseAddress, Int32(ptr.count)))
+        }
+        guard got == Self.noiseBinCount else { return nil }
+        return bins.withUnsafeBufferPointer { Data(buffer: $0) }
+    }
+
+    func importNoiseProfile(_ data: Data) {
+        guard data.count == Self.noiseBinCount * MemoryLayout<Float>.size else { return }
+        data.withUnsafeBytes { raw in
+            let ptr = raw.bindMemory(to: Float.self)
+            NAMEngineSetNoiseProfile(engine, ptr.baseAddress, Int32(ptr.count))
+        }
+        NotificationCenter.default.post(name: .toneVaultStateChanged, object: self)
+    }
+
     public override var fullState: [String: Any]? {
         get {
             var s = super.fullState ?? [:]
@@ -393,13 +515,7 @@ public final class ToneVaultAudioUnit: AUAudioUnit {
             if let ir = irName { s["irName"] = ir }
             s["chainOrder"] = chainOrder
             s["presetName"] = presetName
-            var bins = [Float](repeating: 0, count: Self.noiseBinCount)
-            let got = bins.withUnsafeMutableBufferPointer { ptr in
-                Int(NAMEngineGetNoiseProfile(engine, ptr.baseAddress, Int32(ptr.count)))
-            }
-            if got == Self.noiseBinCount {
-                s["noiseProfile"] = bins.withUnsafeBufferPointer { Data(buffer: $0) }
-            }
+            if let data = exportNoiseProfile() { s["noiseProfile"] = data }
             return s
         }
         set {
@@ -408,14 +524,7 @@ public final class ToneVaultAudioUnit: AUAudioUnit {
             if let p = newValue?["presetName"] as? String { presetName = p }
             if let n = newValue?["modelName"] as? String, let u = ModelStore.url(named: n) { loadModel(url: u) }
             if let ir = newValue?["irName"] as? String, let u = IRStore.url(named: ir) { loadIR(url: u) }
-            if let data = newValue?["noiseProfile"] as? Data,
-               data.count == Self.noiseBinCount * MemoryLayout<Float>.size {
-                data.withUnsafeBytes { raw in
-                    let ptr = raw.bindMemory(to: Float.self)
-                    NAMEngineSetNoiseProfile(engine, ptr.baseAddress, Int32(ptr.count))
-                }
-                NotificationCenter.default.post(name: .toneVaultStateChanged, object: self)
-            }
+            if let data = newValue?["noiseProfile"] as? Data { importNoiseProfile(data) }
         }
     }
 }
