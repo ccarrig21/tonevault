@@ -11,8 +11,11 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with: { submodules: recursive }
-      - name: Tools
-        run: brew install xcodegen ldid
+      - name: Install XcodeGen (prebuilt)
+        run: |
+          curl -fsSL https://github.com/yonaskolb/XcodeGen/releases/latest/download/xcodegen.zip -o "$RUNNER_TEMP/xcodegen.zip"
+          unzip -q "$RUNNER_TEMP/xcodegen.zip" -d "$RUNNER_TEMP"
+          echo "$RUNNER_TEMP/xcodegen/bin" >> "$GITHUB_PATH"
       - name: Generate project
         run: xcodegen generate
       - name: Build (unsigned)
@@ -35,10 +38,8 @@ jobs:
           EOF
           find "$APP" -maxdepth 3 | head -40
           APPEX=$(find "$APP/PlugIns" -name "*.appex" -maxdepth 1 | head -1)
-          APPEX_EXE=$(/usr/libexec/PlistBuddy -c "Print :CFBundleExecutable" "$APPEX/Info.plist")
-          APP_EXE=$(/usr/libexec/PlistBuddy -c "Print :CFBundleExecutable" "$APP/Info.plist")
-          ldid -S"$RUNNER_TEMP/ent.plist" "$APPEX/$APPEX_EXE"
-          ldid -S"$RUNNER_TEMP/ent.plist" "$APP/$APP_EXE"
+          codesign --force --sign - --entitlements "$RUNNER_TEMP/ent.plist" "$APPEX"
+          codesign --force --sign - --entitlements "$RUNNER_TEMP/ent.plist" "$APP"
           mkdir Payload && cp -R "$APP" Payload/ && zip -qry ToneVault.ipa Payload
       - uses: actions/upload-artifact@v4
         with: { name: ToneVault-ipa, path: ToneVault.ipa }
