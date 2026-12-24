@@ -674,6 +674,9 @@ struct FDNReverb {
     // Shimmer octave feedback voice
     PitchShiftTap shimmerTap;
     float shimmerLP = 0.0f;
+    float shimmerHP = 0.0f;
+    float dcX[2] = {0.0f, 0.0f};
+    float dcY[2] = {0.0f, 0.0f};
 
     void prepare(double s) {
         sr = s;
@@ -699,8 +702,29 @@ struct FDNReverb {
         }
         shimmerTap.prepare(sr, 52.0f);
         shimmerLP = 0.0f;
+        shimmerHP = 0.0f;
+        dcX[0] = dcX[1] = dcY[0] = dcY[1] = 0.0f;
         lastMode = -1;
         setMode(1);
+    }
+
+    void reset() {
+        std::fill(preL.begin(), preL.end(), 0.0f);
+        std::fill(preR.begin(), preR.end(), 0.0f);
+        prePos = 0;
+        for (int i = 0; i < 4; ++i) {
+            std::fill(apBuf[i].begin(), apBuf[i].end(), 0.0f);
+            apPos[i] = 0;
+        }
+        for (int i = 0; i < M; ++i) {
+            std::fill(lines[i].begin(), lines[i].end(), 0.0f);
+            pos[i] = 0;
+            dampState[i] = 0.0f;
+        }
+        shimmerTap.reset();
+        shimmerLP = 0.0f;
+        shimmerHP = 0.0f;
+        dcX[0] = dcX[1] = dcY[0] = dcY[1] = 0.0f;
     }
 
     void setMode(int mode) {
@@ -722,6 +746,7 @@ struct FDNReverb {
         if (mode != 4) {
             shimmerTap.reset();
             shimmerLP = 0.0f;
+            shimmerHP = 0.0f;
         }
     }
 
@@ -736,26 +761,36 @@ struct FDNReverb {
         return d + g * v;
     }
 
+    inline float dcBlock(int ch, float x) {
+        // Gentle ~20 Hz DC blocker prevents low-frequency / DC buildup in long tails
+        float y = x - dcX[ch] + 0.997f * dcY[ch];
+        dcX[ch] = x;
+        dcY[ch] = y;
+        return y;
+    }
+
     void process(float *L, float *R, int n, int mode, float decaySec, float preDelayMs, float dampHz, float mixPct) {
         if (preSize <= 0) return;
         mode = std::clamp(mode, 0, 4);
         setMode(mode);
 
-        const float t60 = std::clamp(decaySec, 0.15f, 10.0f);
+        const float t60 = std::clamp(decaySec, 0.15f, 8.5f);
         const float dampCoeff = std::exp(-2.0f * kPi * std::clamp(dampHz, 500.0f, 16000.0f) / (float)sr);
         const int preSamps = std::clamp((int)(preDelayMs * 0.001f * (float)sr), 1, preSize - 2);
         const float wet = std::clamp(mixPct * 0.01f, 0.0f, 1.0f);
         const float dry = 1.0f - wet * 0.45f;
-        const float apG = (mode == 3) ? 0.72f : 0.55f; // Higher chirp diffusion for Spring drip
-        const float gCap = (mode == 4) ? 0.955f : 0.992f;
-        const float shimDamp = std::exp(-2.0f * kPi * 5200.0f / (float)sr);
+        const float apG = (mode == 3) ? 0.68f : 0.55f; // Higher chirp diffusion for Spring drip
+        // Cap per-pass feedback strictly < 1 so short tanks (Room/Spring) and Shimmer always decay cleanly
+        const float gCap = (mode == 0 || mode == 3) ? 0.985f : (mode == 4 ? 0.978f : 0.988f);
+        const float shimLpCoeff = std::exp(-2.0f * kPi * 4200.0f / (float)sr);
+        const float shimHpCoeff = std::exp(-2.0f * kPi * 260.0f / (float)sr);
+        constexpr float invSqrt8 = 0.35355339f;
+        constexpr float shimMix = 0.11f; // Convex blend preserves passivity: ||(1-a)h + a*s|| <= ||h|| < ||lines||
 
         float g[M];
         for (int i = 0; i < M; ++i) {
             g[i] = std::min(gCap, std::pow(10.0f, -3.0f * (float)len[i] / (t60 * (float)sr)));
         }
-
-        constexpr float invSqrt8 = 0.35355339f;
 
         for (int i = 0; i < n; ++i) {
             float inL = L[i], inR = R[i];
@@ -766,8 +801,8 @@ struct FDNReverb {
             preR[prePos] = inR;
             if (++prePos >= preSize) prePos = 0;
 
-            float dL = runAP(1, runAP(0, pL, apG), apG);
-            float dR = runAP(3, runAP(2, pR, apG), apG);
+            float dL = runAP(1, runAP(0, dcBlock(0, pL), apG), apG);
+            float dR = runAP(3, runAP(2, dcBlock(1, pR), apG), apG);
 
             float x[M];
             for (int k = 0; k < M; ++k) {
@@ -776,7 +811,7 @@ struct FDNReverb {
                 x[k] = dampState[k] * g[k];
             }
 
-            // 8x8 Walsh-Hadamard orthogonal feedback matrix
+            // 8x8 Walsh-Hadamard orthogonal feedback matrix (energy-preserving: ||h||_2 == ||x||_2)
             float a0 = x[0] + x[1], a1 = x[0] - x[1];
             float a2 = x[2] + x[3], a3 = x[2] - x[3];
             float a4 = x[4] + x[5], a5 = x[4] - x[5];
@@ -790,20 +825,32 @@ struct FDNReverb {
                 (b0 - b4) * invSqrt8, (b1 - b5) * invSqrt8, (b2 - b6) * invSqrt8, (b3 - b7) * invSqrt8
             };
 
-            float outL = (x[0] + x[2] - x[4] + x[6]) * 0.55f;
-            float outR = (x[1] - x[3] + x[5] + x[7]) * 0.55f;
+            const float outL = (x[0] + x[2] - x[4] + x[6]) * 0.44f;
+            const float outR = (x[1] - x[3] + x[5] + x[7]) * 0.44f;
 
-            float shim = 0.0f;
+            // Strictly passive Shimmer feedback: convex blend with Cauchy-Schwarz bounded octave tap
+            float shimVec = 0.0f;
             if (mode == 4) {
-                float rawShim = shimmerTap.processSample(0.5f * (outL + outR) + 0.25f * (dL + dR), true);
-                shimmerLP = (1.0f - shimDamp) * rawShim + shimDamp * shimmerLP;
-                shim = fastTanh(shimmerLP * 0.85f) * 0.14f;
+                const float tankProj = (x[0] + x[1] + x[2] - x[3] - x[4] + x[5] + x[6] + x[7]) * invSqrt8;
+                float rawShim = shimmerTap.processSample(tankProj, true);
+                shimmerLP = (1.0f - shimLpCoeff) * rawShim + shimLpCoeff * shimmerLP;
+                shimmerHP = (1.0f - shimHpCoeff) * shimmerLP + shimHpCoeff * shimmerHP;
+                const float bandShim = shimmerLP - shimmerHP; // ~260 Hz .. 4.2 kHz silky halo
+                // Gentle saturation + strict unit-norm distribution across all 8 lines
+                const float limited = 1.2f * fastTanh(bandShim / 1.2f);
+                shimVec = limited * invSqrt8;
+                for (int k = 0; k < M; ++k) {
+                    const float sign = (k & 2) ? -1.0f : 1.0f; // Diffuse across modes, avoids DC pole
+                    h[k] = h[k] * (1.0f - shimMix) + (sign * shimVec) * shimMix;
+                }
             }
 
-            const float injL = dL * 0.35f + shim;
-            const float injR = dR * 0.35f + shim;
+            const float injL = dL * 0.28f;
+            const float injR = dR * 0.28f;
             for (int k = 0; k < M; ++k) {
-                lines[k][pos[k]] = std::clamp(h[k] + ((k & 1) ? injR : injL), -4.0f, 4.0f);
+                const float v = h[k] + ((k & 1) ? injR : injL);
+                // Smooth soft ceiling prevents harsh digital rail clipping on hot sustained signals
+                lines[k][pos[k]] = 1.5f * fastTanh(v / 1.5f);
                 if (++pos[k] >= len[k]) pos[k] = 0;
             }
 
@@ -1085,6 +1132,77 @@ struct LoFiTape {
 
             L[i] = inL * dry + xL * wet;
             R[i] = inR * dry + xR * wet;
+        }
+    }
+};
+
+// ============================================================================
+// Stereo Mode & Mid/Side Widener (0: Mono, 1: Stereo, 2: Wide ADT Doubler)
+// ============================================================================
+struct StereoWidener {
+    double sr = 48000.0;
+    std::vector<float> bufR;
+    int wp = 0, mask = 0;
+    float lfoPhase = 0.0f;
+    float wideSmooth = 0.0f;
+
+    void prepare(double s) {
+        sr = (s > 1000.0) ? s : 48000.0;
+        int sz = 1;
+        while (sz < (int)(sr * 0.04) + 16) sz <<= 1;
+        bufR.assign(sz, 0.0f);
+        mask = sz - 1;
+        reset();
+    }
+
+    void reset() {
+        std::fill(bufR.begin(), bufR.end(), 0.0f);
+        wp = 0;
+        lfoPhase = 0.0f;
+        wideSmooth = 0.0f;
+    }
+
+    inline float readFrac(float d) const {
+        float rp = (float)wp - d;
+        int i0 = (int)std::floor(rp);
+        float f = rp - (float)i0;
+        return bufR[i0 & mask] + f * (bufR[(i0 + 1) & mask] - bufR[i0 & mask]);
+    }
+
+    void process(float *L, float *R, int n, int mode, float widthPct) {
+        if (bufR.empty()) return;
+        mode = std::clamp(mode, 0, 2);
+        const float width = (mode == 0) ? 0.0f : std::clamp(widthPct * 0.01f, 0.0f, 2.0f);
+        const float wideTarget = (mode == 2) ? 1.0f : 0.0f;
+        const float sm = 1.0f - std::exp(-1.0f / (0.015f * (float)sr));
+        const float lfoInc = 2.0f * kPi * 0.36f / (float)sr;
+        const float baseD = 0.0115f * (float)sr;
+        const float depthD = 0.00085f * (float)sr;
+
+        for (int i = 0; i < n; ++i) {
+            float l = L[i], r = R[i];
+            bufR[wp] = r;
+            float d = std::clamp(baseD + std::sin(lfoPhase) * depthD, 2.0f, (float)mask - 4.0f);
+            float dblR = readFrac(d);
+            wp = (wp + 1) & mask;
+            lfoPhase += lfoInc;
+            if (lfoPhase >= 2.0f * kPi) lfoPhase -= 2.0f * kPi;
+
+            wideSmooth += (wideTarget - wideSmooth) * sm;
+            if (wideSmooth > 0.0005f) {
+                r = r * (1.0f - wideSmooth) + dblR * wideSmooth;
+            }
+
+            if (mode == 0) {
+                float mono = 0.5f * (l + r);
+                L[i] = mono;
+                R[i] = mono;
+            } else {
+                float mid = 0.5f * (l + r);
+                float side = 0.5f * (l - r) * width;
+                L[i] = mid + side;
+                R[i] = mid - side;
+            }
         }
     }
 };

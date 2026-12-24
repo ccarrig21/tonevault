@@ -110,7 +110,11 @@ enum {
     TVParamLoFiTone = 71,
     TVParamLoFiMix = 72,
 
-    TVParamCount = 73
+    /* Stereo Output Mode */
+    TVParamStereoMode = 73,  /* 0: Mono, 1: Stereo, 2: Wide */
+    TVParamStereoWidth = 74, /* 0..200 % */
+
+    TVParamCount = 75
 };
 
 /* Block IDs for chain ordering */
@@ -134,11 +138,14 @@ enum {
 NAMEngineRef NAMEngineCreate(void);
 void NAMEngineDestroy(NAMEngineRef);
 void NAMEnginePrepare(NAMEngineRef, double sampleRate, int maxFrames);
+void NAMEngineReset(NAMEngineRef);
+void NAMEngineSetOutputFade(NAMEngineRef, bool muted);
 bool NAMEngineLoadModel(NAMEngineRef, const char *path);
 bool NAMEngineLoadIR(NAMEngineRef, const float *samples, int count);
 void NAMEngineSetParam(NAMEngineRef, int id, float value);
 void NAMEngineSetChainOrder(NAMEngineRef, const int *order, int count);
 void NAMEngineProcess(NAMEngineRef, const float *in, float *outL, float *outR, int frames);
+void NAMEngineProcessStereo(NAMEngineRef, const float *inL, const float *inR, float *outL, float *outR, int frames);
 
 /* Spectral Denoiser noise-profile controls */
 void NAMEngineStartNoiseLearn(NAMEngineRef, float seconds); /* <= 0 cancels */

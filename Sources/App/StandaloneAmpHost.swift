@@ -46,6 +46,7 @@ final class StandaloneAmpHost: ObservableObject {
     private var paramToken: AUParameterObserverToken?
     private var saveWork: DispatchWorkItem?
     private var graphWired = false
+    private var stopGeneration = 0
 
     init() {
         inputChannel = UserDefaults.standard.integer(forKey: Self.inChKey)
@@ -116,6 +117,7 @@ final class StandaloneAmpHost: ObservableObject {
             statusError = "Audio engine is still initializing."
             return
         }
+        stopGeneration += 1
         isStarting = true
         statusError = nil
 
@@ -135,6 +137,7 @@ final class StandaloneAmpHost: ObservableObject {
 
     private func activateAndRun() {
         do {
+            stopGeneration += 1
             let session = AVAudioSession.sharedInstance()
             try session.setCategory(
                 .playAndRecord,
@@ -144,6 +147,9 @@ final class StandaloneAmpHost: ObservableObject {
             try? session.setPreferredSampleRate(48000)
             try? session.setPreferredIOBufferDuration(0.0029)
             try session.setActive(true)
+
+            audioUnit?.resetBuffers()
+            audioUnit?.setOutputFade(muted: false)
 
             try wireGraph()
             engine.prepare()
@@ -162,16 +168,39 @@ final class StandaloneAmpHost: ObservableObject {
     }
 
     func stop() {
+        stopGeneration += 1
+        let gen = stopGeneration
         stopMetering()
-        if engine.isRunning {
-            engine.stop()
-        }
         isRunning = false
         isStarting = false
         inLevel = 0
         outLevel = 0
-        try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
-        refreshRouteInfo()
+
+        // Sample-accurate 20 ms fade-out prevents popping when stopping loud reverb/FX tails
+        audioUnit?.setOutputFade(muted: true)
+
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.04) { [weak self] in
+            guard let self, self.stopGeneration == gen else { return }
+            if self.engine.isRunning {
+                self.engine.stop()
+            }
+            self.audioUnit?.resetBuffers()
+            try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+            self.refreshRouteInfo()
+        }
+    }
+
+    func cycleInputChannel() {
+        guard inputChannelCount >= 2 else { return }
+        inputChannel = (inputChannel + 1) % 3 // 0: CH 1, 1: CH 2, 2: ST 1+2
+    }
+
+    var inputChannelLabel: String {
+        switch inputChannel {
+        case 1: return "CH 2"
+        case 2: return "ST"
+        default: return "CH 1"
+        }
     }
 
     private func wireGraph() throws {
@@ -190,7 +219,7 @@ final class StandaloneAmpHost: ObservableObject {
         }
 
         inputChannelCount = Int(hwFmt.channelCount)
-        if inputChannel >= inputChannelCount {
+        if inputChannelCount < 2 && inputChannel != 0 {
             inputChannel = 0
         }
 
@@ -215,6 +244,7 @@ final class StandaloneAmpHost: ObservableObject {
                 if self.isRunning {
                     self.engine.stop()
                     do {
+                        self.audioUnit?.setOutputFade(muted: false)
                         try self.wireGraph()
                         self.engine.prepare()
                         try self.engine.start()
@@ -240,6 +270,7 @@ final class StandaloneAmpHost: ObservableObject {
                 case .began:
                     self.stopMetering()
                     self.engine.stop()
+                    self.audioUnit?.resetBuffers()
                     self.isRunning = false
                     self.refreshRouteInfo()
                 case .ended:
@@ -443,12 +474,13 @@ struct StandaloneAmpView: View {
 
             if host.inputChannelCount >= 2 {
                 Button {
-                    host.inputChannel = (host.inputChannel == 0) ? 1 : 0
+                    host.cycleInputChannel()
                 } label: {
-                    Text("CH \(host.inputChannel + 1)")
+                    Text(host.inputChannelLabel)
                         .font(.system(size: 10, weight: .bold, design: .monospaced))
                         .padding(.horizontal, 8).padding(.vertical, 5)
-                        .background(Color.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 6))
+                        .background(host.inputChannel == 2 ? AnyShapeStyle(Theme.gradient) : AnyShapeStyle(Color.white.opacity(0.08)),
+                                    in: RoundedRectangle(cornerRadius: 6))
                         .foregroundStyle(.white)
                 }
                 .buttonStyle(.plain)

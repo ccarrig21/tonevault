@@ -44,9 +44,20 @@ struct Card<Content: View>: View {
 struct BrowseView: View {
     @EnvironmentObject var api: TONE3000
     @State private var q = ""
+    @State private var formatIndex = 0 // 0: NAM, 1: IR, 2: All
+    @State private var sort: ToneSort = .trending
+    @State private var gear: ToneGear = .all
     @State private var tones: [Tone] = []
+    @State private var page = 1
+    @State private var totalPages = 1
     @State private var busy = false
     @State private var error: String?
+    @State private var requestID = 0
+
+    private var activeFormat: ToneFormat {
+        let all = ToneFormat.allCases
+        return (formatIndex >= 0 && formatIndex < all.count) ? all[formatIndex] : .nam
+    }
 
     var body: some View {
         NavigationStack {
@@ -59,36 +70,175 @@ struct BrowseView: View {
                         Text("Open the Account tab to add your key and connect.").font(.subheadline).foregroundStyle(.secondary)
                     }
                 } else {
-                    ScrollView {
-                        LazyVStack(spacing: 10) {
-                            if let error { Text(error).font(.footnote).foregroundStyle(.red) }
-                            ForEach(tones) { t in
-                                NavigationLink(value: t) {
-                                    Card {
-                                        VStack(alignment: .leading, spacing: 3) {
-                                            Text(t.title).font(.system(.body, design: .rounded).weight(.semibold)).foregroundStyle(.white)
-                                            if !t.subtitle.isEmpty { Text(t.subtitle).font(.caption).foregroundStyle(.secondary) }
+                    VStack(spacing: 8) {
+                        filterBar
+                            .padding(.horizontal, 16)
+                            .padding(.top, 4)
+
+                        ScrollView {
+                            LazyVStack(spacing: 10) {
+                                if let error { Text(error).font(.footnote).foregroundStyle(.red) }
+                                if !busy && tones.isEmpty && error == nil {
+                                    Text("No matching captures found.")
+                                        .font(.subheadline)
+                                        .foregroundStyle(.secondary)
+                                        .padding(.vertical, 32)
+                                }
+                                ForEach(tones) { t in
+                                    NavigationLink(value: t) {
+                                        Card {
+                                            VStack(alignment: .leading, spacing: 5) {
+                                                HStack(spacing: 8) {
+                                                    Text(t.title)
+                                                        .font(.system(.body, design: .rounded).weight(.semibold))
+                                                        .foregroundStyle(.white)
+                                                        .lineLimit(1)
+                                                    Spacer(minLength: 4)
+                                                    Text(t.format.uppercased())
+                                                        .font(.system(size: 9.5, weight: .heavy, design: .rounded))
+                                                        .padding(.horizontal, 7).padding(.vertical, 2)
+                                                        .background(
+                                                            t.isIR ? AnyShapeStyle(Color.cyan.opacity(0.24)) : AnyShapeStyle(Theme.accent.opacity(0.24)),
+                                                            in: Capsule()
+                                                        )
+                                                        .foregroundStyle(t.isIR ? Color.cyan : Theme.accent)
+                                                }
+                                                if !t.subtitle.isEmpty {
+                                                    Text(t.subtitle)
+                                                        .font(.caption)
+                                                        .foregroundStyle(.secondary)
+                                                        .lineLimit(1)
+                                                }
+                                                if t.downloads > 0 || t.favorites > 0 {
+                                                    HStack(spacing: 10) {
+                                                        if t.downloads > 0 {
+                                                            Label(Self.compactCount(t.downloads), systemImage: "arrow.down.circle")
+                                                        }
+                                                        if t.favorites > 0 {
+                                                            Label(Self.compactCount(t.favorites), systemImage: "heart")
+                                                        }
+                                                    }
+                                                    .font(.system(size: 10.5, design: .rounded))
+                                                    .foregroundStyle(.white.opacity(0.55))
+                                                }
+                                            }
                                         }
+                                    }.buttonStyle(.plain)
+                                }
+                                if busy {
+                                    ProgressView().padding()
+                                } else if page < totalPages {
+                                    Button("Load more") {
+                                        Task { await run(reset: false) }
                                     }
-                                }.buttonStyle(.plain)
-                            }
-                            if busy { ProgressView().padding() }
-                        }.padding(16)
+                                    .font(.system(size: 13, weight: .semibold, design: .rounded))
+                                    .padding(.horizontal, 18).padding(.vertical, 9)
+                                    .background(Theme.card, in: Capsule())
+                                    .overlay(Capsule().stroke(Color.white.opacity(0.12)))
+                                    .foregroundStyle(.white)
+                                    .padding(.vertical, 6)
+                                }
+                            }.padding(.horizontal, 16).padding(.bottom, 16)
+                        }
+                        .refreshable { await run(reset: true) }
                     }
                 }
             }
             .navigationTitle("Browse")
-            .searchable(text: $q, prompt: "Search amps, pedals, rigs")
-            .onSubmit(of: .search) { Task { await run() } }
+            .searchable(text: $q, prompt: "Search amps, cabs, pedals, IRs")
+            .onSubmit(of: .search) { Task { await run(reset: true) } }
+            .onChange(of: formatIndex) { _ in Task { await run(reset: true) } }
+            .onChange(of: sort) { _ in Task { await run(reset: true) } }
+            .onChange(of: gear) { _ in Task { await run(reset: true) } }
             .navigationDestination(for: Tone.self) { ToneDetailView(tone: $0) }
-            .task { if api.signedIn && tones.isEmpty { await run() } }
+            .task { if api.signedIn && tones.isEmpty { await run(reset: true) } }
         }
     }
 
-    private func run() async {
-        busy = true; error = nil
-        do { tones = try await api.search(q) } catch { self.error = error.localizedDescription }
-        busy = false
+    private var filterBar: some View {
+        VStack(spacing: 8) {
+            SegmentBar(options: ToneFormat.allCases.map(\.label), selection: $formatIndex)
+            HStack(spacing: 8) {
+                Menu {
+                    ForEach(ToneSort.allCases) { opt in
+                        Button {
+                            sort = opt
+                        } label: {
+                            if sort == opt {
+                                Label(opt.label, systemImage: "checkmark")
+                            } else {
+                                Label(opt.label, systemImage: opt.icon)
+                            }
+                        }
+                    }
+                } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: sort.icon).font(.caption2).foregroundStyle(Theme.accent)
+                        Text(sort.label).font(.system(size: 12, weight: .semibold, design: .rounded))
+                        Image(systemName: "chevron.down").font(.system(size: 9)).foregroundStyle(.secondary)
+                    }
+                    .padding(.horizontal, 11).padding(.vertical, 6)
+                    .background(Theme.card, in: Capsule())
+                    .overlay(Capsule().stroke(Color.white.opacity(0.1)))
+                    .foregroundStyle(.white)
+                }
+
+                Menu {
+                    ForEach(ToneGear.allCases) { opt in
+                        Button {
+                            gear = opt
+                        } label: {
+                            if gear == opt {
+                                Label(opt.label, systemImage: "checkmark")
+                            } else {
+                                Text(opt.label)
+                            }
+                        }
+                    }
+                } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: "guitars").font(.caption2).foregroundStyle(gear == .all ? Color.secondary : Theme.accent)
+                        Text(gear.label).font(.system(size: 12, weight: .semibold, design: .rounded))
+                        Image(systemName: "chevron.down").font(.system(size: 9)).foregroundStyle(.secondary)
+                    }
+                    .padding(.horizontal, 11).padding(.vertical, 6)
+                    .background(Theme.card, in: Capsule())
+                    .overlay(Capsule().stroke(Color.white.opacity(0.1)))
+                    .foregroundStyle(.white)
+                }
+
+                Spacer()
+            }
+        }
+    }
+
+    private static func compactCount(_ n: Int) -> String {
+        if n >= 1000 { return String(format: "%.1fk", Double(n) / 1000.0) }
+        return "\(n)"
+    }
+
+    private func run(reset: Bool) async {
+        requestID += 1
+        let myID = requestID
+        let targetPage = reset ? 1 : (page + 1)
+        busy = true
+        error = nil
+        do {
+            let res = try await api.search(q, format: activeFormat, sort: sort, gear: gear, page: targetPage)
+            guard myID == requestID else { return }
+            if reset {
+                tones = res.tones
+            } else {
+                let seen = Set(tones.map(\.id))
+                tones.append(contentsOf: res.tones.filter { !seen.contains($0.id) })
+            }
+            page = res.page
+            totalPages = res.totalPages
+        } catch {
+            guard myID == requestID else { return }
+            self.error = error.localizedDescription
+        }
+        if myID == requestID { busy = false }
     }
 }
 
@@ -105,6 +255,10 @@ struct ToneDetailView: View {
             Backdrop()
             ScrollView {
                 LazyVStack(spacing: 10) {
+                    Text(tone.isIR ? "Saves to Library › Cab IRs (.wav)" : "Saves to Library › Amps (.nam)")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .frame(maxWidth: .infinity, alignment: .leading)
                     if let error { Text(error).font(.footnote).foregroundStyle(.red) }
                     ForEach(models) { m in
                         Card {

@@ -110,6 +110,7 @@ enum PresetStore {
 
     private static let stdOrder = [8, 0, 1, 10, 11, 2, 3, 4, 9, 5, 12, 6, 7]
     private static let tightOrder = [8, 0, 10, 11, 2, 3, 4, 9, 1, 5, 12, 6, 7]
+    private static let piezoOrder = [8, 0, 1, 9, 12, 10, 11, 2, 3, 4, 5, 6, 7]
 
     static let factory: [RigPreset] = [
         // =====================================================================
@@ -335,8 +336,73 @@ enum PresetStore {
         ),
 
         // =====================================================================
-        // ACOUSTIC GUITAR (12) — Amp & Cab bypassed by default (except Body IR)
+        // ACOUSTIC GUITAR (18) — Amp & Cab bypassed by default (except Body IR)
         // =====================================================================
+        RigPreset(
+            name: "Piezo → Condenser Mic", isFactory: true, category: "acoustic",
+            summary: "De-Quack EQ · Preamp Warmth · Parallel Comp · Wide Room",
+            chainOrder: piezoOrder,
+            params: [6: 0, 7: 1, 8: 0, 9: 0, 10: 0, 11: 0, 12: 0, 13: 1, 47: 1, 50: 1,
+                     15: -25, 16: 2.6, 17: 22, 18: 155, 19: 2.5, 20: 55,
+                     51: 1.5, 52: -4.0, 53: -2.0, 54: -2.5, 55: -5.5, 56: -3.5, 57: 2.5, 58: 2.5,
+                     68: 14, 69: 0, 70: 0, 71: 8800, 72: 26,
+                     37: 0, 38: 1.2, 39: 18, 40: 6600, 41: 20,
+                     73: 2, 74: 115]
+        ),
+        RigPreset(
+            name: "Piezo Dreadnought Body", isFactory: true, category: "acoustic",
+            summary: "Woody 100Hz Lift · Deep 1.6k Quack Notch · Warm Room",
+            chainOrder: piezoOrder,
+            params: [6: 0, 7: 1, 8: 0, 9: 0, 10: 0, 11: 0, 12: 0, 13: 1, 47: 1, 50: 1,
+                     15: -24, 16: 2.4, 17: 24, 18: 165, 19: 2.0, 20: 50,
+                     51: 3.0, 52: -3.5, 53: -2.5, 54: -3.0, 55: -6.0, 56: -4.0, 57: 2.0, 58: 3.0,
+                     68: 16, 69: 0, 70: 0, 71: 8200, 72: 28,
+                     37: 0, 38: 1.3, 39: 20, 40: 6200, 41: 22,
+                     73: 1, 74: 110]
+        ),
+        RigPreset(
+            name: "Piezo Fingerstyle Warm", isFactory: true, category: "acoustic",
+            summary: "Transient-Safe Comp · Velvet EQ · Subtle Air · Wide Plate",
+            chainOrder: piezoOrder,
+            params: [6: 0, 7: 1, 8: 0, 9: 0, 10: 0, 11: 0, 12: 0, 13: 1, 47: 1, 50: 1,
+                     15: -27, 16: 2.8, 17: 28, 18: 185, 19: 3.5, 20: 60,
+                     51: 2.0, 52: -3.0, 53: -1.5, 54: -2.0, 55: -4.5, 56: -3.0, 57: 3.0, 58: 2.0,
+                     68: 12, 69: 0, 70: 0, 71: 9200, 72: 22,
+                     37: 1, 38: 1.9, 39: 26, 40: 6400, 41: 24,
+                     73: 2, 74: 125]
+        ),
+        RigPreset(
+            name: "Piezo Strummer Studio", isFactory: true, category: "acoustic",
+            summary: "Peak-Taming Comp · Anti-Boom / Anti-Zing EQ · Tight Room",
+            chainOrder: piezoOrder,
+            params: [6: 0, 7: 1, 8: 0, 9: 0, 10: 0, 11: 0, 12: 0, 13: 1, 47: 1, 50: 1,
+                     15: -22, 16: 4.0, 17: 10, 18: 110, 19: 3.0, 20: 65,
+                     51: -1.5, 52: -5.0, 53: -3.0, 54: -2.5, 55: -5.0, 56: -4.5, 57: 2.0, 58: 3.0,
+                     68: 10, 69: 0, 70: 0, 71: 9500, 72: 20,
+                     37: 0, 38: 0.9, 39: 14, 40: 6800, 41: 15,
+                     73: 1, 74: 105]
+        ),
+        RigPreset(
+            name: "Piezo Live Anti-Quack", isFactory: true, category: "acoustic",
+            summary: "Mono Mix-Ready · Tight Low End · Deep Quack Notch",
+            chainOrder: piezoOrder,
+            params: [6: 0, 7: 1, 8: 0, 9: 0, 10: 0, 11: 0, 12: 0, 13: 1, 47: 1,
+                     15: -23, 16: 3.5, 17: 12, 18: 115, 19: 3.0, 20: 70,
+                     51: -3.5, 52: -5.5, 53: -2.5, 54: -1.5, 55: -6.5, 56: -3.5, 57: 1.5, 58: 3.0,
+                     37: 0, 38: 0.8, 39: 14, 40: 6000, 41: 12,
+                     73: 0, 74: 0]
+        ),
+        RigPreset(
+            name: "Piezo Nylon / Classical", isFactory: true, category: "acoustic",
+            summary: "Round Mellow EQ · Tamed Attack · Warm Preamp · Hall",
+            chainOrder: piezoOrder,
+            params: [6: 0, 7: 1, 8: 0, 9: 0, 10: 0, 11: 0, 12: 0, 13: 1, 47: 1, 50: 1,
+                     15: -28, 16: 2.2, 17: 30, 18: 190, 19: 2.5, 20: 45,
+                     51: 2.5, 52: -3.0, 53: -1.0, 54: -1.5, 55: -4.0, 56: -5.0, 57: -2.5, 58: 2.5,
+                     68: 18, 69: 0, 70: 0, 71: 6800, 72: 28,
+                     37: 2, 38: 2.1, 39: 28, 40: 5200, 41: 24,
+                     73: 2, 74: 120]
+        ),
         RigPreset(
             name: "Acoustic Natural", isFactory: true, category: "acoustic",
             summary: "Gentle Parallel Comp · Warm Room",

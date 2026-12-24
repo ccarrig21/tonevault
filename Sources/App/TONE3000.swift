@@ -2,7 +2,93 @@ import SwiftUI
 import AuthenticationServices
 import CryptoKit
 
-struct Tone: Identifiable, Hashable { let id: String; let title: String; let subtitle: String }
+enum ToneFormat: String, CaseIterable, Identifiable {
+    case nam = "nam"
+    case ir = "ir"
+    case all = "all"
+
+    var id: String { rawValue }
+    var label: String {
+        switch self {
+        case .nam: return "NAM"
+        case .ir: return "IR"
+        case .all: return "All"
+        }
+    }
+    var queryValue: String? { self == .all ? nil : rawValue }
+}
+
+enum ToneSort: String, CaseIterable, Identifiable {
+    case trending = "trending"
+    case downloadsAllTime = "downloads-all-time"
+    case newest = "newest"
+    case oldest = "oldest"
+    case bestMatch = "best-match"
+
+    var id: String { rawValue }
+    var label: String {
+        switch self {
+        case .trending: return "Trending"
+        case .downloadsAllTime: return "Popular"
+        case .newest: return "Newest"
+        case .oldest: return "Oldest"
+        case .bestMatch: return "Best Match"
+        }
+    }
+    var icon: String {
+        switch self {
+        case .trending: return "flame.fill"
+        case .downloadsAllTime: return "arrow.down.circle"
+        case .newest: return "clock"
+        case .oldest: return "clock.arrow.circlepath"
+        case .bestMatch: return "sparkles"
+        }
+    }
+}
+
+enum ToneGear: String, CaseIterable, Identifiable {
+    case all = "all"
+    case ampCab = "amp-cab"
+    case amp = "amp"
+    case cab = "cab"
+    case pedal = "pedal"
+    case outboard = "outboard"
+    case space = "space"
+    case experimental = "experimental"
+
+    var id: String { rawValue }
+    var label: String {
+        switch self {
+        case .all: return "All Gear"
+        case .ampCab: return "Amp + Cab"
+        case .amp: return "Amp"
+        case .cab: return "Cab"
+        case .pedal: return "Pedal"
+        case .outboard: return "Outboard"
+        case .space: return "Space"
+        case .experimental: return "Experimental"
+        }
+    }
+    var queryValue: String? { self == .all ? nil : rawValue }
+}
+
+struct Tone: Identifiable, Hashable {
+    let id: String
+    let title: String
+    let subtitle: String
+    let format: String
+    let downloads: Int
+    let favorites: Int
+
+    var isIR: Bool { format.lowercased() == "ir" }
+}
+
+struct ToneSearchPage {
+    let tones: [Tone]
+    let page: Int
+    let totalPages: Int
+}
+
 struct RemoteModel: Identifiable, Hashable { let id: String; let name: String; let size: String; let url: String }
 enum ApiError: LocalizedError {
     case auth, http(Int)
@@ -107,15 +193,45 @@ final class TONE3000: NSObject, ObservableObject, ASWebAuthenticationPresentatio
         return ""
     }
 
-    func search(_ query: String, page: Int = 1) async throws -> [Tone] {
-        var q: [URLQueryItem] = [.init(name: "page", value: "\(page)"), .init(name: "page_size", value: "24"), .init(name: "format", value: "nam")]
+    private func intVal(_ d: [String: Any], _ key: String) -> Int {
+        if let n = d[key] as? Int { return n }
+        if let s = d[key] as? String, let n = Int(s) { return n }
+        return 0
+    }
+
+    func search(_ query: String,
+                format: ToneFormat = .nam,
+                sort: ToneSort = .trending,
+                gear: ToneGear = .all,
+                page: Int = 1) async throws -> ToneSearchPage {
+        var q: [URLQueryItem] = [
+            .init(name: "page", value: "\(page)"),
+            .init(name: "page_size", value: "25"),
+            .init(name: "sort", value: sort.rawValue),
+        ]
+        if let f = format.queryValue { q.append(.init(name: "format", value: f)) }
+        if let g = gear.queryValue { q.append(.init(name: "gears", value: g)) }
         if !query.isEmpty { q.append(.init(name: "query", value: query)) }
+
         let j = try await get("/tones/search", q)
-        return (j["data"] as? [[String: Any]] ?? []).map { d in
+        let tones = (j["data"] as? [[String: Any]] ?? []).map { d in
+            let fmt = str(d, ["format"]).lowercased()
             let user = (d["user"] as? [String: Any]).map { str($0, ["username", "name"]) } ?? ""
-            let parts = [str(d, ["gear"]), user.isEmpty ? "" : "by \(user)", str(d, ["models_count"]).isEmpty ? "" : "\(str(d, ["models_count"])) models"]
-            return Tone(id: str(d, ["id"]), title: str(d, ["title", "name"]), subtitle: parts.filter { !$0.isEmpty }.joined(separator: " · "))
+            let countKey = fmt == "ir" ? "irs_count" : "models_count"
+            let countVal = intVal(d, countKey) > 0 ? intVal(d, countKey) : intVal(d, "models_count")
+            let countLabel = countVal > 0 ? "\(countVal) \(fmt == "ir" ? (countVal == 1 ? "IR" : "IRs") : (countVal == 1 ? "model" : "models"))" : ""
+            let parts = [str(d, ["gear"]), user.isEmpty ? "" : "by \(user)", countLabel]
+            return Tone(
+                id: str(d, ["id"]),
+                title: str(d, ["title", "name"]),
+                subtitle: parts.filter { !$0.isEmpty }.joined(separator: " · "),
+                format: fmt.isEmpty ? (format.queryValue ?? "nam") : fmt,
+                downloads: intVal(d, "downloads_count"),
+                favorites: intVal(d, "favorites_count")
+            )
         }
+        let totalPages = max(1, intVal(j, "total_pages"))
+        return ToneSearchPage(tones: tones, page: page, totalPages: totalPages)
     }
 
     func models(for tone: Tone) async throws -> [RemoteModel] {
@@ -131,7 +247,15 @@ final class TONE3000: NSObject, ObservableObject, ASWebAuthenticationPresentatio
         let (tmp, resp) = try await URLSession.shared.download(for: authed(u))
         let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
         guard code == 200 else { throw ApiError.http(code) }
-        let dest = ModelStore.writeDir.appendingPathComponent(ModelStore.sanitize("\(tone.title) - \(m.name)") + ".nam")
+
+        let suggestedExt = (resp.suggestedFilename.map { URL(fileURLWithPath: $0).pathExtension.lowercased() } ?? "")
+        let urlExt = u.pathExtension.lowercased()
+        let detectedExt = !suggestedExt.isEmpty ? suggestedExt : urlExt
+        let isIR = tone.isIR || IRStore.exts.contains(detectedExt)
+
+        let ext = isIR ? (IRStore.exts.contains(detectedExt) ? detectedExt : "wav") : "nam"
+        let dir = isIR ? IRStore.writeDir : ModelStore.writeDir
+        let dest = dir.appendingPathComponent(ModelStore.sanitize("\(tone.title) - \(m.name)") + ".\(ext)")
         try? FileManager.default.removeItem(at: dest)
         try FileManager.default.moveItem(at: tmp, to: dest)
     }

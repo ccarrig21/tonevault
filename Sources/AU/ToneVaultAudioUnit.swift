@@ -217,6 +217,9 @@ public final class ToneVaultAudioUnit: AUAudioUnit {
         .init(name: "Wobble", min: 0, max: 100, def: 35, unit: "%"),
         .init(name: "Tone", min: 600, max: 12000, def: 5200, unit: "Hz"),
         .init(name: "Mix", min: 0, max: 100, def: 60, unit: "%"),
+        // 73..74 Stereo Output Mode
+        .init(name: "Stereo Mode", min: 0, max: 2, def: 1, unit: ""),
+        .init(name: "Width", min: 0, max: 200, def: 100, unit: "%"),
     ]
 
     private let engine: NAMEngineRef = NAMEngineCreate()
@@ -230,8 +233,8 @@ public final class ToneVaultAudioUnit: AUAudioUnit {
     private var activeSampleRate: Double = 48000.0
     private var loadedIRURL: URL?
 
-    // Lightweight metering & input channel select for standalone host
-    var inputChannel: Int = 0
+    // Lightweight metering & input channel select (0: Ch 1, 1: Ch 2, 2: Stereo L+R)
+    var inputChannel: Int = 2
     private(set) var inputPeak: Float = 0
     private(set) var outputPeak: Float = 0
 
@@ -317,19 +320,21 @@ public final class ToneVaultAudioUnit: AUAudioUnit {
                 out[i].mDataByteSize = bytes
                 if out[i].mData == nil, i < spare.count { out[i].mData = spare[i].mData }
             }
-            let chIdx = (self.inputChannel >= 0 && self.inputChannel < inList.count) ? self.inputChannel : 0
+            let stereoIn = (self.inputChannel == 2 && inList.count >= 2)
+            let chIdx = (self.inputChannel == 1 && inList.count >= 2) ? 1 : 0
             guard out.count > 0, inList.count > 0,
-                  let inp = inList[chIdx].mData?.assumingMemoryBound(to: Float.self),
+                  let inL = inList[stereoIn ? 0 : chIdx].mData?.assumingMemoryBound(to: Float.self),
                   let l = out[0].mData?.assumingMemoryBound(to: Float.self) else { return noErr }
+            let inR = (stereoIn ? inList[1].mData?.assumingMemoryBound(to: Float.self) : nil) ?? inL
             let r = out.count > 1 ? (out[1].mData?.assumingMemoryBound(to: Float.self) ?? l) : l
 
             let n = Int(frames)
             var inMax: Float = 0
             for i in 0..<n {
-                let a = abs(inp[i])
+                let a = max(abs(inL[i]), abs(inR[i]))
                 if a > inMax { inMax = a }
             }
-            NAMEngineProcess(eng, inp, l, r, Int32(frames))
+            NAMEngineProcessStereo(eng, inL, inR, l, r, Int32(frames))
             var outMax: Float = 0
             for i in 0..<n {
                 let a = max(abs(l[i]), abs(r[i]))
@@ -339,6 +344,17 @@ public final class ToneVaultAudioUnit: AUAudioUnit {
             self.outputPeak = max(outMax, self.outputPeak * 0.85)
             return noErr
         }
+    }
+
+    // MARK: - Clickless Fade & Tail Reset
+    func setOutputFade(muted: Bool) {
+        NAMEngineSetOutputFade(engine, muted)
+    }
+
+    func resetBuffers() {
+        NAMEngineReset(engine)
+        inputPeak = 0
+        outputPeak = 0
     }
 
     // MARK: - Spectral Denoiser Controls

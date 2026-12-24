@@ -1,7 +1,7 @@
 import SwiftUI
 import AudioToolbox
 
-enum ActiveModal { case none, models, irs, presets }
+enum ActiveModal { case none, models, irs, presets, stereo }
 
 final class PluginModel: ObservableObject {
     let au: ToneVaultAudioUnit
@@ -204,6 +204,7 @@ struct PluginView: View {
                 }
             }
             Spacer()
+            stereoPill
             Button { model.open(.presets) } label: {
                 HStack(spacing: 5) {
                     Image(systemName: "slider.horizontal.3").font(.caption2)
@@ -221,6 +222,22 @@ struct PluginView: View {
                 Circle().fill(model.irName == nil ? Color.gray.opacity(0.5) : Theme.accent).frame(width: 7, height: 7)
             }
         }
+    }
+
+    private var stereoPill: some View {
+        let mode = model.values.count > 73 ? Int(round(model.values[73])) : 1
+        let label = mode == 0 ? "MONO" : (mode == 2 ? "WIDE" : "ST")
+        let icon = mode == 0 ? "speaker.wave.1" : (mode == 2 ? "dot.radiowaves.left.and.right" : "speaker.wave.2")
+        return Button { model.open(.stereo) } label: {
+            HStack(spacing: 4) {
+                Image(systemName: icon).font(.system(size: 9.5, weight: .bold))
+                Text(label).font(.system(size: 10, weight: .heavy, design: .rounded))
+            }
+            .padding(.horizontal, 8).padding(.vertical, 5)
+            .background(mode == 2 ? AnyShapeStyle(Theme.gradient) : AnyShapeStyle(Theme.card), in: Capsule())
+            .overlay(Capsule().stroke(mode == 0 ? Color.white.opacity(0.1) : Theme.accent.opacity(0.45)))
+            .foregroundStyle(mode == 0 ? Color.secondary : Color.white)
+        }.buttonStyle(.plain)
     }
 
     // MARK: - Horizontal Reorderable Signal Chain Strip
@@ -473,6 +490,8 @@ struct PluginView: View {
                                       onPick: { model.chooseIR($0) })
                 case .presets:
                     presetPickerContent
+                case .stereo:
+                    stereoModalContent
                 case .none:
                     EmptyView()
                 }
@@ -480,6 +499,49 @@ struct PluginView: View {
             .padding(14)
             .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 18))
             .padding(12)
+        }
+    }
+
+    private var stereoModalContent: some View {
+        let modeBinding = Binding<Int>(
+            get: { model.values.count > 73 ? Int(round(model.values[73])) : 1 },
+            set: { model.set(73, Double($0)) }
+        )
+        let widthSpec = ToneVaultAudioUnit.specs[74]
+        let widthBinding = Binding<Double>(
+            get: { model.values.count > 74 ? model.values[74] : 100 },
+            set: { model.set(74, $0) }
+        )
+        let mode = modeBinding.wrappedValue
+        let hint: String = {
+            switch mode {
+            case 0: return "Sums L+R to centered mono — ideal for single PA speakers or mono tracks."
+            case 2: return "Adds a subtle double-tracked micro-delay on R so even mono guitars feel wide."
+            default: return "True stereo imaging across modulation, delay, reverb, and dual-channel inputs."
+            }
+        }()
+
+        return VStack(spacing: 12) {
+            HStack {
+                Text("Stereo Mode").font(.headline)
+                Spacer()
+                Button("Done") { model.modal = .none }
+            }
+            SegmentBar(options: ["Mono", "Stereo", "Wide"], selection: modeBinding)
+            Knob(label: "Width",
+                 value: widthBinding,
+                 range: Double(widthSpec.min)...Double(widthSpec.max),
+                 def: Double(widthSpec.def),
+                 unit: widthSpec.unit,
+                 size: 62)
+                .opacity(mode == 0 ? 0.35 : 1.0)
+                .disabled(mode == 0)
+            Text(hint)
+                .font(.system(size: 11.5, design: .rounded))
+                .foregroundStyle(Color.secondary)
+                .multilineTextAlignment(.center)
+                .padding(.horizontal, 8)
+                .padding(.bottom, 4)
         }
     }
 

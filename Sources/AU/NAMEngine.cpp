@@ -64,6 +64,12 @@ struct Engine {
     tv::OctaveShifter oct;
     tv::AutoWah wah;
     tv::LoFiTape lofi;
+    tv::StereoWidener stereo;
+
+    // Clickless stop/start fade & tail reset
+    std::atomic<bool> resetRequested{false};
+    std::atomic<float> fadeTarget{1.0f};
+    float outFade = 1.0f;
 
     // Clickless per-block bypass smoothing
     std::array<float, TVBlockCount> blkSmooth{1, 0, 0, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0};
@@ -84,7 +90,8 @@ struct Engine {
             0, 0, 0, 0, 0, 0, 0, 0,                // 51..58 7-band EQ + level
             0, 100, 50, 5500,                      // 59..62 octave
             0, 55, 65, 70, 80,                     // 63..67 auto-wah
-            25, 0, 35, 5200, 60                    // 68..72 lo-fi tape
+            25, 0, 35, 5200, 60,                   // 68..72 lo-fi tape
+            1, 100                                 // 73..74 stereo mode & width
         };
         for (int i = 0; i < TVParamCount; ++i) p[i].store(defs[i], std::memory_order_relaxed);
     }
@@ -194,6 +201,10 @@ void NAMEnginePrepare(NAMEngineRef r, double sr, int maxFrames) {
     e->oct.prepare(e->sr);
     e->wah.prepare(e->sr);
     e->lofi.prepare(e->sr);
+    e->stereo.prepare(e->sr);
+    e->resetRequested.store(false, std::memory_order_relaxed);
+    e->fadeTarget.store(1.0f, std::memory_order_relaxed);
+    e->outFade = 0.0f; // Fade in smoothly over ~20ms on start
 
     e->eqDirty = true;
     e->cabDirty = true;
@@ -206,6 +217,16 @@ void NAMEnginePrepare(NAMEngineRef r, double sr, int maxFrames) {
         std::lock_guard<std::mutex> g(e->irMtx);
         if (e->ir) e->ir->reset();
     }
+}
+
+void NAMEngineReset(NAMEngineRef r) {
+    auto *e = static_cast<Engine *>(r);
+    e->resetRequested.store(true, std::memory_order_release);
+}
+
+void NAMEngineSetOutputFade(NAMEngineRef r, bool muted) {
+    auto *e = static_cast<Engine *>(r);
+    e->fadeTarget.store(muted ? 0.0f : 1.0f, std::memory_order_release);
 }
 
 bool NAMEngineLoadModel(NAMEngineRef r, const char *path) {
@@ -291,14 +312,59 @@ void NAMEngineSetNoiseProfile(NAMEngineRef r, const float *bins, int count) {
 }
 
 void NAMEngineProcess(NAMEngineRef r, const float *in, float *oL, float *oR, int n) {
+    NAMEngineProcessStereo(r, in, in, oL, oR, n);
+}
+
+void NAMEngineProcessStereo(NAMEngineRef r, const float *inL, const float *inR, float *oL, float *oR, int n) {
     auto *e = static_cast<Engine *>(r);
     if (n <= 0) return;
     if (n > e->maxFrames) {
         for (int off = 0; off < n; off += e->maxFrames) {
             int c = std::min(n - off, e->maxFrames);
-            NAMEngineProcess(r, in + off, oL + off, oR + off, c);
+            NAMEngineProcessStereo(r, inL + off, inR + off, oL + off, oR + off, c);
         }
         return;
+    }
+
+    if (e->resetRequested.exchange(false, std::memory_order_acquire)) {
+        e->eqLo.reset(); e->eqMid.reset(); e->eqHi.reset();
+        e->cabHP.reset(); e->cabLP.reset();
+        e->gateEnv = 0.0f; e->gateGain = 1.0f;
+        e->denoise.resetBuffers();
+        e->denoiseWasActive = false;
+        e->comp.envDb = -90.0f;
+        for (int c = 0; c < 2; ++c) {
+            e->drive.preHP[c].reset(); e->drive.midBump[c].reset();
+            e->drive.toneLP[c].reset(); e->drive.aaLP[c].reset();
+            e->drive.prevIn[c] = 0.0f;
+            e->drive.lastTone = -1.0f;
+            e->drive.lastMode = -1;
+        }
+        std::fill(e->mod.bufL.begin(), e->mod.bufL.end(), 0.0f);
+        std::fill(e->mod.bufR.begin(), e->mod.bufR.end(), 0.0f);
+        e->mod.writePos = 0; e->mod.phase = 0.0f;
+        std::memset(e->mod.apState, 0, sizeof(e->mod.apState));
+        e->mod.phaserFb[0] = e->mod.phaserFb[1] = 0.0f;
+        std::fill(e->delay.bufL.begin(), e->delay.bufL.end(), 0.0f);
+        std::fill(e->delay.bufR.begin(), e->delay.bufR.end(), 0.0f);
+        e->delay.writePos = 0; e->delay.wowPhase = 0.0f;
+        e->delay.lpL.reset(); e->delay.lpR.reset();
+        e->delay.hpL.reset(); e->delay.hpR.reset();
+        e->reverb.reset();
+        for (int c = 0; c < 2; ++c) {
+            for (int b = 0; b < tv::GraphicEQ7::kBands; ++b) e->geq.filt[c][b].reset();
+            e->oct.subTap[c].reset(); e->oct.upTap[c].reset(); e->oct.toneLP[c].reset();
+            e->wah.ic1eq[c] = e->wah.ic2eq[c] = 0.0f;
+            e->lofi.lp[c].reset(); e->lofi.hp[c].reset();
+        }
+        e->wah.env = 0.0f; e->wah.lfoPhase = 0.0f;
+        std::fill(e->lofi.bufL.begin(), e->lofi.bufL.end(), 0.0f);
+        std::fill(e->lofi.bufR.begin(), e->lofi.bufR.end(), 0.0f);
+        e->lofi.wp = 0; e->lofi.p1 = e->lofi.p2 = 0.0f;
+        e->lofi.holdCnt = 0.0f; e->lofi.holdL = e->lofi.holdR = 0.0f;
+        e->stereo.reset();
+        e->eqDirty = true;
+        e->cabDirty = true;
     }
 
     if (e->eqDirty.exchange(false)) updateEQ(e);
@@ -310,9 +376,8 @@ void NAMEngineProcess(NAMEngineRef r, const float *in, float *oL, float *oR, int
     float *L = e->bufL.data();
     float *R = e->bufR.data();
     for (int i = 0; i < n; ++i) {
-        float x = in[i] * inG;
-        L[i] = x;
-        R[i] = x;
+        L[i] = inL[i] * inG;
+        R[i] = inR[i] * inG;
     }
 
     const uint64_t packed = e->chainOrder.load(std::memory_order_relaxed);
@@ -451,12 +516,32 @@ void NAMEngineProcess(NAMEngineRef r, const float *in, float *oL, float *oR, int
         }
     }
 
+    const int stereoMode = (int)std::lround(e->p[TVParamStereoMode].load(std::memory_order_relaxed));
+    const float stereoWidth = e->p[TVParamStereoWidth].load(std::memory_order_relaxed);
+    e->stereo.process(L, R, n, stereoMode, stereoWidth);
+
+    const float fadeGoal = e->fadeTarget.load(std::memory_order_relaxed);
+    const float fadeStep = 1.0f / std::max(1.0f, 0.020f * (float)e->sr);
+    float fade = e->outFade;
+
     for (int i = 0; i < n; ++i) {
-        float yL = L[i] * outG;
-        float yR = R[i] * outG;
-        oL[i] = std::isfinite(yL) ? yL : 0.0f;
-        oR[i] = std::isfinite(yR) ? yR : 0.0f;
+        if (fade < fadeGoal) fade = std::min(fadeGoal, fade + fadeStep);
+        else if (fade > fadeGoal) fade = std::max(fadeGoal, fade - fadeStep);
+
+        float yL = L[i] * outG * fade;
+        float yR = R[i] * outG * fade;
+        // Transparent safety limiter above +-0.85 prevents digital pops/clips on extreme peaks
+        auto limit = [](float v) -> float {
+            if (!std::isfinite(v)) return 0.0f;
+            const float a = std::fabs(v);
+            if (a <= 0.85f) return v;
+            const float s = (v < 0.0f) ? -1.0f : 1.0f;
+            return s * (0.85f + 0.14f * tv::fastTanh((a - 0.85f) / 0.35f));
+        };
+        oL[i] = limit(yL);
+        oR[i] = limit(yR);
     }
+    e->outFade = fade;
 }
 
 } // extern "C"
