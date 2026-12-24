@@ -1,7 +1,22 @@
 import SwiftUI
 import AudioToolbox
+import UIKit
+import UniformTypeIdentifiers
 
-enum ActiveModal { case none, models, irs, presets, stereo }
+enum ActiveModal { case none, models, irs, irsB, presets, stereo, tuner }
+
+struct ShareFileItem: Identifiable {
+    let id = UUID()
+    let url: URL
+}
+
+struct ShareSheet: UIViewControllerRepresentable {
+    let items: [Any]
+    func makeUIViewController(context: Context) -> UIActivityViewController {
+        UIActivityViewController(activityItems: items, applicationActivities: nil)
+    }
+    func updateUIViewController(_ uiViewController: UIActivityViewController, context: Context) {}
+}
 
 final class PluginModel: ObservableObject {
     let au: ToneVaultAudioUnit
@@ -10,6 +25,7 @@ final class PluginModel: ObservableObject {
     @Published var selected: EffectBlock = .amp
     @Published var modelName: String?
     @Published var irName: String?
+    @Published var irBName: String?
     @Published var presetName: String
     @Published var loading = false
     @Published var modal: ActiveModal = .none
@@ -19,7 +35,22 @@ final class PluginModel: ObservableObject {
     @Published var noiseState: Int = 0
     @Published var noiseProgress: Double = 0
 
+    // A/B compare state
+    @Published var abSlot: Int = 0
+    private var abValues: [[Double]?] = [nil, nil]
+    private var abOrders: [[Int]?] = [nil, nil]
+
+    // Chromatic Tuner state
+    @Published var tunerFreq: Float = 0
+    @Published var tunerClarity: Float = 0
+    @Published var tunerMute: Bool = false
+    private var tunerTimer: Timer?
+
+    // Tap Tempo state
+    private var tapTimes: [TimeInterval] = []
+
     var importAction: (() -> Void)?
+    var importPresetsAction: (() -> Void)?
     private var token: AUParameterObserverToken?
     private var obs: NSObjectProtocol?
     private var learnTimer: Timer?
@@ -30,6 +61,7 @@ final class PluginModel: ObservableObject {
         chainOrder = au.chainOrder
         modelName = au.modelName
         irName = au.irName
+        irBName = au.irBName
         presetName = au.presetName
         noiseState = au.noiseLearnState
         noiseProgress = au.noiseLearnProgress
@@ -43,6 +75,7 @@ final class PluginModel: ObservableObject {
             guard let self else { return }
             self.modelName = self.au.modelName
             self.irName = self.au.irName
+            self.irBName = self.au.irBName
             self.chainOrder = self.au.chainOrder
             self.presetName = self.au.presetName
             self.noiseState = self.au.noiseLearnState
@@ -52,6 +85,8 @@ final class PluginModel: ObservableObject {
 
     deinit {
         learnTimer?.invalidate()
+        tunerTimer?.invalidate()
+        au.setTuner(enabled: false, mute: false)
         if let obs { NotificationCenter.default.removeObserver(obs) }
     }
 
@@ -67,6 +102,71 @@ final class PluginModel: ObservableObject {
 
     func toggle(_ b: EffectBlock) {
         set(b.enableParamIndex, isEnabled(b) ? 0 : 1)
+    }
+
+    // MARK: - A/B Tone Compare
+    func toggleAB() {
+        let next = abSlot == 0 ? 1 : 0
+        abValues[abSlot] = values
+        abOrders[abSlot] = chainOrder
+
+        if let savedVals = abValues[next], let savedOrder = abOrders[next] {
+            au.setChainOrder(savedOrder)
+            for (i, v) in savedVals.enumerated() where i < values.count {
+                set(i, v)
+            }
+        } else {
+            // First flip initializes B from A so user can tweak & compare immediately
+            abValues[next] = values
+            abOrders[next] = chainOrder
+        }
+        abSlot = next
+    }
+
+    // MARK: - Tap Tempo
+    func tapTempo() {
+        let now = ProcessInfo.processInfo.systemUptime
+        if let last = tapTimes.last, now - last > 2.5 {
+            tapTimes.removeAll()
+        }
+        tapTimes.append(now)
+        if tapTimes.count > 5 {
+            tapTimes.removeFirst(tapTimes.count - 5)
+        }
+        guard tapTimes.count >= 2 else { return }
+        var sum = 0.0
+        for i in 1..<tapTimes.count { sum += tapTimes[i] - tapTimes[i - 1] }
+        let avg = sum / Double(tapTimes.count - 1)
+        guard avg > 0.1 else { return }
+        let bpm = max(40.0, min(240.0, round(60.0 / avg)))
+        set(78, bpm)
+    }
+
+    // MARK: - Tuner Controls
+    func startTuner() {
+        au.setTuner(enabled: true, mute: tunerMute)
+        tunerTimer?.invalidate()
+        tunerTimer = Timer.scheduledTimer(withTimeInterval: 1.0 / 25.0, repeats: true) { [weak self] _ in
+            guard let self else { return }
+            let st = self.au.tunerState()
+            self.tunerFreq = st.freq
+            self.tunerClarity = st.clarity
+        }
+    }
+
+    func stopTuner() {
+        tunerTimer?.invalidate()
+        tunerTimer = nil
+        au.setTuner(enabled: false, mute: false)
+        tunerFreq = 0
+        tunerClarity = 0
+    }
+
+    func toggleTunerMute() {
+        tunerMute.toggle()
+        if modal == .tuner {
+            au.setTuner(enabled: true, mute: tunerMute)
+        }
     }
 
     func toggleNoiseLearn() {
@@ -113,6 +213,16 @@ final class PluginModel: ObservableObject {
         au.setChainOrder(next)
     }
 
+    func moveBlock(id sourceID: Int, toTargetID targetID: Int) {
+        guard sourceID != targetID,
+              let from = chainOrder.firstIndex(of: sourceID),
+              let to = chainOrder.firstIndex(of: targetID) else { return }
+        var next = chainOrder
+        let item = next.remove(at: from)
+        next.insert(item, at: to)
+        au.setChainOrder(next)
+    }
+
     func canMove(_ b: EffectBlock, by delta: Int) -> Bool {
         guard let idx = chainOrder.firstIndex(of: b.rawValue) else { return false }
         let target = idx + delta
@@ -126,8 +236,15 @@ final class PluginModel: ObservableObject {
     }
 
     func open(_ m: ActiveModal) {
+        if modal == .tuner && m != .tuner { stopTuner() }
         refreshLists()
         modal = m
+        if m == .tuner { startTuner() }
+    }
+
+    func closeModal() {
+        if modal == .tuner { stopTuner() }
+        modal = .none
     }
 
     func chooseModel(_ f: ModelFile?) {
@@ -146,10 +263,26 @@ final class PluginModel: ObservableObject {
         }
     }
 
+    func chooseIRB(_ f: ModelFile?) {
+        loading = true
+        au.loadIRB(url: f?.url) { [weak self] ok in
+            self?.loading = false
+            if ok { self?.modal = .none }
+        }
+    }
+
     func loadPreset(_ p: RigPreset) {
         au.applyPreset(p)
         values = au.params.map { Double($0.value) }
         modal = .none
+    }
+
+    func stepPreset(by delta: Int) {
+        let all = PresetStore.factory + PresetStore.listUser()
+        guard !all.isEmpty else { return }
+        let cur = all.firstIndex(where: { $0.name == presetName }) ?? 0
+        let next = (cur + delta + all.count) % all.count
+        loadPreset(all[next])
     }
 
     func savePreset(named name: String) {
@@ -158,6 +291,41 @@ final class PluginModel: ObservableObject {
         PresetStore.save(au.snapshotPreset(named: trimmed))
         refreshLists()
     }
+
+    func exportPresetsURL() -> URL? {
+        refreshLists()
+        let payload = userPresets.isEmpty ? [au.snapshotPreset(named: presetName)] : userPresets
+        guard let data = PresetStore.exportJSON(payload) else { return nil }
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("ToneVault-Presets.json")
+        do {
+            try data.write(to: url, options: .atomic)
+            return url
+        } catch {
+            return nil
+        }
+    }
+}
+
+private struct ChainDropDelegate: DropDelegate {
+    let targetID: Int
+    let model: PluginModel
+    @Binding var draggingID: Int?
+
+    func dropEntered(info: DropInfo) {
+        guard let src = draggingID, src != targetID else { return }
+        withAnimation(.spring(response: 0.22, dampingFraction: 0.85)) {
+            model.moveBlock(id: src, toTargetID: targetID)
+        }
+    }
+
+    func performDrop(info: DropInfo) -> Bool {
+        draggingID = nil
+        return true
+    }
+
+    func dropUpdated(info: DropInfo) -> DropProposal? {
+        DropProposal(operation: .move)
+    }
 }
 
 struct PluginView: View {
@@ -165,6 +333,10 @@ struct PluginView: View {
     var showTitle: Bool = true
     @State private var newPresetName = ""
     @State private var presetFilter = 0 // 0: All, 1: Electric, 2: Acoustic, 3: FX, 4: Saved
+    @State private var fileSearch = ""
+    @State private var presetSearch = ""
+    @State private var draggingBlockID: Int?
+    @State private var shareItem: ShareFileItem?
     private let cols = [GridItem(.adaptive(minimum: 74), spacing: 8)]
 
     var body: some View {
@@ -180,48 +352,85 @@ struct PluginView: View {
             if model.modal != .none { modalOverlay }
         }
         .preferredColorScheme(.dark)
+        .sheet(item: $shareItem) { item in
+            ShareSheet(items: [item.url])
+        }
+        .onChange(of: model.modal) { next in
+            if next == .models || next == .irs || next == .irsB {
+                fileSearch = ""
+            } else if next == .presets {
+                presetSearch = ""
+            }
+        }
     }
 
     // MARK: - Top Header
     private var header: some View {
-        HStack(spacing: 10) {
+        HStack(spacing: 7) {
             if showTitle {
                 Text("TONEVAULT")
-                    .font(.system(size: 14, weight: .heavy, design: .rounded)).tracking(2.5)
+                    .font(.system(size: 13.5, weight: .heavy, design: .rounded)).tracking(2.0)
                     .foregroundStyle(Theme.gradient)
+                    .lineLimit(1)
             } else {
-                HStack(spacing: 6) {
+                HStack(spacing: 5) {
                     Text(model.modelName ?? "No Amp")
-                        .font(.system(size: 12, weight: .semibold, design: .rounded))
+                        .font(.system(size: 11.5, weight: .semibold, design: .rounded))
                         .foregroundStyle(model.modelName == nil ? Color.secondary : Color.white)
                         .lineLimit(1)
                     if let ir = model.irName {
                         Text("· \(ir)")
-                            .font(.system(size: 11, design: .rounded))
+                            .font(.system(size: 10.5, design: .rounded))
                             .foregroundStyle(Theme.accent)
                             .lineLimit(1)
                     }
                 }
             }
-            Spacer()
+            Spacer(minLength: 4)
+
+            Button { model.open(.tuner) } label: {
+                Image(systemName: "tuningfork")
+                    .font(.system(size: 10.5, weight: .bold))
+                    .frame(width: 26, height: 24)
+                    .background(model.modal == .tuner ? AnyShapeStyle(Theme.gradient) : AnyShapeStyle(Theme.card), in: Capsule())
+                    .overlay(Capsule().stroke(Color.white.opacity(0.1)))
+                    .foregroundStyle(Color.white)
+            }.buttonStyle(.plain)
+
+            abPill
             stereoPill
+
             Button { model.open(.presets) } label: {
-                HStack(spacing: 5) {
+                HStack(spacing: 4) {
                     Image(systemName: "slider.horizontal.3").font(.caption2)
-                    Text(model.presetName).font(.system(size: 11.5, weight: .semibold, design: .rounded)).lineLimit(1)
-                    Image(systemName: "chevron.down").font(.system(size: 9))
+                    Text(model.presetName).font(.system(size: 11, weight: .semibold, design: .rounded)).lineLimit(1)
+                    Image(systemName: "chevron.down").font(.system(size: 8.5))
                 }
-                .padding(.horizontal, 10).padding(.vertical, 5)
+                .padding(.horizontal, 9).padding(.vertical, 5)
                 .background(Theme.card, in: Capsule())
                 .overlay(Capsule().stroke(Color.white.opacity(0.1)))
                 .foregroundStyle(Color.white)
             }.buttonStyle(.plain)
 
-            HStack(spacing: 4) {
-                Circle().fill(model.modelName == nil ? Color.gray.opacity(0.5) : Color.green).frame(width: 7, height: 7)
-                Circle().fill(model.irName == nil ? Color.gray.opacity(0.5) : Theme.accent).frame(width: 7, height: 7)
+            HStack(spacing: 3) {
+                Circle().fill(model.modelName == nil ? Color.gray.opacity(0.5) : Color.green).frame(width: 6, height: 6)
+                Circle().fill(model.irName == nil ? Color.gray.opacity(0.5) : Theme.accent).frame(width: 6, height: 6)
+                if model.irBName != nil {
+                    Circle().fill(Color.cyan).frame(width: 6, height: 6)
+                }
             }
         }
+    }
+
+    private var abPill: some View {
+        Button { model.toggleAB() } label: {
+            Text(model.abSlot == 0 ? "A" : "B")
+                .font(.system(size: 10, weight: .heavy, design: .rounded))
+                .frame(width: 24, height: 24)
+                .background(model.abSlot == 1 ? AnyShapeStyle(Theme.gradient) : AnyShapeStyle(Theme.card), in: Capsule())
+                .overlay(Capsule().stroke(model.abSlot == 1 ? Theme.accent.opacity(0.6) : Color.white.opacity(0.12)))
+                .foregroundStyle(Color.white)
+        }.buttonStyle(.plain)
     }
 
     private var stereoPill: some View {
@@ -229,24 +438,32 @@ struct PluginView: View {
         let label = mode == 0 ? "MONO" : (mode == 2 ? "WIDE" : "ST")
         let icon = mode == 0 ? "speaker.wave.1" : (mode == 2 ? "dot.radiowaves.left.and.right" : "speaker.wave.2")
         return Button { model.open(.stereo) } label: {
-            HStack(spacing: 4) {
-                Image(systemName: icon).font(.system(size: 9.5, weight: .bold))
-                Text(label).font(.system(size: 10, weight: .heavy, design: .rounded))
+            HStack(spacing: 3) {
+                Image(systemName: icon).font(.system(size: 9, weight: .bold))
+                Text(label).font(.system(size: 9.5, weight: .heavy, design: .rounded))
             }
-            .padding(.horizontal, 8).padding(.vertical, 5)
+            .padding(.horizontal, 7).padding(.vertical, 5)
             .background(mode == 2 ? AnyShapeStyle(Theme.gradient) : AnyShapeStyle(Theme.card), in: Capsule())
             .overlay(Capsule().stroke(mode == 0 ? Color.white.opacity(0.1) : Theme.accent.opacity(0.45)))
             .foregroundStyle(mode == 0 ? Color.secondary : Color.white)
         }.buttonStyle(.plain)
     }
 
-    // MARK: - Horizontal Reorderable Signal Chain Strip
+    // MARK: - Horizontal Reorderable Signal Chain Strip (Drag or < / >)
     private var chainStrip: some View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 4) {
                 ForEach(Array(model.chainOrder.enumerated()), id: \.element) { idx, raw in
                     if let blk = EffectBlock(rawValue: raw) {
                         chainTile(blk)
+                            .onDrag {
+                                draggingBlockID = blk.rawValue
+                                return NSItemProvider(object: String(blk.rawValue) as NSString)
+                            }
+                            .onDrop(of: [UTType.text],
+                                    delegate: ChainDropDelegate(targetID: blk.rawValue,
+                                                                model: model,
+                                                                draggingID: $draggingBlockID))
                         if idx < model.chainOrder.count - 1 {
                             Image(systemName: "chevron.right")
                                 .font(.system(size: 8, weight: .bold))
@@ -262,6 +479,7 @@ struct PluginView: View {
     private func chainTile(_ blk: EffectBlock) -> some View {
         let on = model.isEnabled(blk)
         let isSel = model.selected == blk
+        let isDragging = draggingBlockID == blk.rawValue
         return VStack(spacing: 4) {
             Button { model.toggle(blk) } label: {
                 Circle()
@@ -288,6 +506,7 @@ struct PluginView: View {
                 .stroke(isSel ? AnyShapeStyle(Theme.gradient) : AnyShapeStyle(Color.white.opacity(on ? 0.14 : 0.06)),
                         lineWidth: isSel ? 1.5 : 1)
         )
+        .opacity(isDragging ? 0.55 : 1.0)
         .contentShape(RoundedRectangle(cornerRadius: 10))
         .onTapGesture { model.selected = blk }
     }
@@ -347,14 +566,24 @@ struct PluginView: View {
 
             if blk == .amp {
                 fileBar(icon: "waveform",
+                        badge: nil,
                         label: model.loading ? "Loading…" : (model.modelName ?? "Load a .nam model"),
                         action: { model.open(.models) })
             } else if blk == .cab {
-                fileBar(icon: "hifispeaker.fill",
-                        label: model.loading ? "Loading…" : (model.irName ?? "Load a .wav Cab IR"),
-                        action: { model.open(.irs) })
+                VStack(spacing: 6) {
+                    fileBar(icon: "hifispeaker.fill",
+                            badge: "A",
+                            label: model.loading ? "Loading…" : (model.irName ?? "Load Cab / Body IR A"),
+                            action: { model.open(.irs) })
+                    fileBar(icon: "hifispeaker.2.fill",
+                            badge: "B",
+                            label: model.loading ? "Loading…" : (model.irBName ?? "Optional IR B (Dual / Blend)"),
+                            action: { model.open(.irsB) })
+                }
             } else if blk == .denoise {
                 denoiseLearnBar
+            } else if blk == .delay {
+                delaySyncBar
             }
 
             if blk == .eq {
@@ -412,6 +641,65 @@ struct PluginView: View {
         .overlay(RoundedRectangle(cornerRadius: 14).stroke(Color.white.opacity(0.09)))
     }
 
+    private var delaySyncBar: some View {
+        let bpm = model.values.count > 78 ? model.values[78] : 120
+        let syncIdx = model.values.count > 79 ? Int(round(model.values[79])) : 0
+        let mults: [Double] = [0, 2.0, 1.0, 0.75, 0.5, 0.25]
+        let syncedMs = (syncIdx > 0 && syncIdx < mults.count)
+            ? min(1200, max(20, (60000.0 / max(40, bpm)) * mults[syncIdx]))
+            : model.values[33]
+
+        return VStack(spacing: 6) {
+            HStack(spacing: 6) {
+                Button { model.tapTempo() } label: {
+                    Text("TAP")
+                        .font(.system(size: 10.5, weight: .heavy, design: .rounded))
+                        .padding(.horizontal, 10).padding(.vertical, 5)
+                        .background(Theme.gradient, in: Capsule())
+                        .foregroundStyle(.white)
+                }.buttonStyle(.plain)
+
+                HStack(spacing: 4) {
+                    Button { model.set(78, max(40, bpm - 1)) } label: {
+                        Image(systemName: "minus").font(.system(size: 9, weight: .bold))
+                            .frame(width: 22, height: 22)
+                            .background(Color.white.opacity(0.08), in: Circle())
+                    }.buttonStyle(.plain).foregroundStyle(.white)
+
+                    Text("\(Int(round(bpm))) BPM")
+                        .font(.system(size: 11.5, weight: .bold, design: .monospaced))
+                        .foregroundStyle(.white)
+                        .frame(minWidth: 62)
+
+                    Button { model.set(78, min(240, bpm + 1)) } label: {
+                        Image(systemName: "plus").font(.system(size: 9, weight: .bold))
+                            .frame(width: 22, height: 22)
+                            .background(Color.white.opacity(0.08), in: Circle())
+                    }.buttonStyle(.plain).foregroundStyle(.white)
+                }
+
+                Spacer()
+
+                if syncIdx > 0 {
+                    Text("\(Int(round(syncedMs))) ms")
+                        .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                        .foregroundStyle(Theme.accent)
+                }
+            }
+
+            SegmentBar(
+                options: ["Free", "1/2", "1/4", "1/8D", "1/8", "1/16"],
+                selection: Binding(
+                    get: { model.values.count > 79 ? Int(round(model.values[79])) : 0 },
+                    set: { model.set(79, Double($0)) }
+                )
+            )
+        }
+        .padding(.horizontal, 10).padding(.vertical, 7)
+        .background(Color.black.opacity(0.24), in: RoundedRectangle(cornerRadius: 10))
+        .overlay(RoundedRectangle(cornerRadius: 10).stroke(Color.white.opacity(0.08)))
+    }
+
     private var denoiseLearnBar: some View {
         VStack(spacing: 6) {
             HStack(spacing: 8) {
@@ -459,25 +747,32 @@ struct PluginView: View {
         .overlay(RoundedRectangle(cornerRadius: 10).stroke(Color.white.opacity(0.1)))
     }
 
-    private func fileBar(icon: String, label: String, action: @escaping () -> Void) -> some View {
+    private func fileBar(icon: String, badge: String?, label: String, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             HStack(spacing: 8) {
-                Image(systemName: icon).foregroundStyle(Theme.accent)
+                Image(systemName: icon).foregroundStyle(badge == "B" ? Color.cyan : Theme.accent)
+                if let badge {
+                    Text(badge)
+                        .font(.system(size: 9.5, weight: .heavy, design: .monospaced))
+                        .padding(.horizontal, 5).padding(.vertical, 1.5)
+                        .background((badge == "B" ? Color.cyan : Theme.accent).opacity(0.22), in: RoundedRectangle(cornerRadius: 4))
+                        .foregroundStyle(badge == "B" ? Color.cyan : Theme.accent)
+                }
                 Text(label).lineLimit(1)
                 Spacer()
                 Image(systemName: "chevron.up.chevron.down").font(.caption2).foregroundStyle(Color.secondary)
             }
-            .font(.system(size: 12.5, weight: .medium, design: .rounded))
-            .padding(.horizontal, 11).padding(.vertical, 8)
+            .font(.system(size: 12, weight: .medium, design: .rounded))
+            .padding(.horizontal, 11).padding(.vertical, 7)
             .background(Color.black.opacity(0.28), in: RoundedRectangle(cornerRadius: 10))
             .overlay(RoundedRectangle(cornerRadius: 10).stroke(Color.white.opacity(0.1)))
         }.buttonStyle(.plain).foregroundStyle(Color.white)
     }
 
-    // MARK: - Modal Pickers (Models / Cab IRs / Presets)
+    // MARK: - Modal Pickers (Models / Cab IRs / Presets / Stereo / Tuner)
     private var modalOverlay: some View {
         ZStack {
-            Color.black.opacity(0.58).ignoresSafeArea().onTapGesture { model.modal = .none }
+            Color.black.opacity(0.58).ignoresSafeArea().onTapGesture { model.closeModal() }
             VStack(spacing: 8) {
                 switch model.modal {
                 case .models:
@@ -485,13 +780,19 @@ struct PluginView: View {
                                       emptyText: "No .nam files yet. Download in the ToneVault app or tap Import.",
                                       onPick: { model.chooseModel($0) })
                 case .irs:
-                    filePickerContent(title: "Cabinet IRs", files: model.irs, current: model.irName,
-                                      emptyText: "No .wav IR files yet. Drop .wav IRs in Files › ToneVault › IRs or tap Import.",
+                    filePickerContent(title: "Cabinet / Body IR A", files: model.irs, current: model.irName,
+                                      emptyText: "No .wav IR files yet. Download in Browse or tap Import.",
                                       onPick: { model.chooseIR($0) })
+                case .irsB:
+                    filePickerContent(title: "Cabinet / Body IR B", files: model.irs, current: model.irBName,
+                                      emptyText: "No .wav IR files yet. Load a second IR for dual-cab or stereo blend.",
+                                      onPick: { model.chooseIRB($0) })
                 case .presets:
                     presetPickerContent
                 case .stereo:
                     stereoModalContent
+                case .tuner:
+                    tunerModalContent
                 case .none:
                     EmptyView()
                 }
@@ -500,6 +801,83 @@ struct PluginView: View {
             .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 18))
             .padding(12)
         }
+    }
+
+    private var tunerModalContent: some View {
+        let valid = model.tunerFreq >= 55 && model.tunerClarity > 0.6
+        let noteNames = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"]
+        let midi = valid ? (69.0 + 12.0 * log2(Double(model.tunerFreq) / 440.0)) : 69.0
+        let nearest = Int(round(midi))
+        let cents = valid ? ((midi - Double(nearest)) * 100.0) : 0.0
+        let noteName = valid ? noteNames[((nearest % 12) + 12) % 12] : "—"
+        let octave = valid ? "\(nearest / 12 - 1)" : ""
+        let inTune = valid && abs(cents) <= 3.5
+
+        return VStack(spacing: 14) {
+            HStack {
+                Text("Chromatic Tuner").font(.headline)
+                Spacer()
+                Button("Done") { model.closeModal() }
+            }
+
+            HStack(alignment: .firstTextBaseline, spacing: 4) {
+                Text(noteName)
+                    .font(.system(size: 58, weight: .heavy, design: .rounded))
+                    .foregroundStyle(inTune ? Color.green : (valid ? Color.white : Color.secondary))
+                if valid {
+                    Text(octave)
+                        .font(.system(size: 22, weight: .bold, design: .rounded))
+                        .foregroundStyle(Color.secondary)
+                }
+            }
+
+            // Cents bar (-50 .. +50)
+            GeometryReader { geo in
+                let w = geo.size.width
+                let norm = valid ? max(0.0, min(1.0, (cents + 50.0) / 100.0)) : 0.5
+                ZStack {
+                    Capsule().fill(Color.white.opacity(0.1)).frame(height: 10)
+                    Rectangle()
+                        .fill(inTune ? Color.green : Color.white.opacity(0.35))
+                        .frame(width: 2, height: 22)
+                    if valid {
+                        Circle()
+                            .fill(inTune ? AnyShapeStyle(Color.green) : AnyShapeStyle(Theme.gradient))
+                            .frame(width: 16, height: 16)
+                            .shadow(color: inTune ? Color.green.opacity(0.8) : Theme.accent.opacity(0.6), radius: 5)
+                            .position(x: w * norm, y: geo.size.height * 0.5)
+                    }
+                }
+            }
+            .frame(height: 28)
+            .padding(.horizontal, 6)
+
+            HStack {
+                Text(valid ? String(format: "%.1f Hz", model.tunerFreq) : "Play a single string")
+                    .font(.system(size: 13, weight: .semibold, design: .monospaced))
+                    .foregroundStyle(Color.secondary)
+                Spacer()
+                if valid {
+                    Text(String(format: "%+.0f ¢", cents))
+                        .font(.system(size: 13, weight: .bold, design: .monospaced))
+                        .foregroundStyle(inTune ? Color.green : Color.white)
+                }
+            }
+            .padding(.horizontal, 6)
+
+            Button { model.toggleTunerMute() } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: model.tunerMute ? "speaker.slash.fill" : "speaker.wave.2.fill")
+                    Text(model.tunerMute ? "Output Muted" : "Mute While Tuning")
+                        .font(.system(size: 12.5, weight: .semibold, design: .rounded))
+                }
+                .padding(.horizontal, 14).padding(.vertical, 8)
+                .background(model.tunerMute ? AnyShapeStyle(Color.red.opacity(0.32)) : AnyShapeStyle(Theme.card), in: Capsule())
+                .overlay(Capsule().stroke(model.tunerMute ? Color.red.opacity(0.65) : Color.white.opacity(0.12)))
+                .foregroundStyle(.white)
+            }.buttonStyle(.plain)
+        }
+        .padding(.bottom, 4)
     }
 
     private var stereoModalContent: some View {
@@ -517,7 +895,7 @@ struct PluginView: View {
             switch mode {
             case 0: return "Sums L+R to centered mono — ideal for single PA speakers or mono tracks."
             case 2: return "Adds a subtle double-tracked micro-delay on R so even mono guitars feel wide."
-            default: return "True stereo imaging across modulation, delay, reverb, and dual-channel inputs."
+            default: return "True stereo imaging across modulation, delay, reverb, and dual-IR cabs."
             }
         }()
 
@@ -525,7 +903,7 @@ struct PluginView: View {
             HStack {
                 Text("Stereo Mode").font(.headline)
                 Spacer()
-                Button("Done") { model.modal = .none }
+                Button("Done") { model.closeModal() }
             }
             SegmentBar(options: ["Mono", "Stereo", "Wide"], selection: modeBinding)
             Knob(label: "Width",
@@ -547,21 +925,28 @@ struct PluginView: View {
 
     private func filePickerContent(title: String, files: [ModelFile], current: String?,
                                    emptyText: String, onPick: @escaping (ModelFile?) -> Void) -> some View {
-        VStack(spacing: 8) {
+        let q = fileSearch.trimmingCharacters(in: .whitespaces).lowercased()
+        let filtered = q.isEmpty ? files : files.filter { $0.name.lowercased().contains(q) }
+
+        return VStack(spacing: 8) {
             HStack {
                 Text(title).font(.headline)
                 Spacer()
                 if current != nil { Button("Unload") { onPick(nil) }.foregroundStyle(Color.secondary) }
                 Button("Import…") { model.importAction?() }
-                Button("Done") { model.modal = .none }
+                Button("Done") { model.closeModal() }
             }
-            if files.isEmpty {
-                Text(emptyText).font(.footnote).foregroundStyle(Color.secondary)
+            if !files.isEmpty {
+                searchField(placeholder: "Filter files…", text: $fileSearch)
+            }
+            if filtered.isEmpty {
+                Text(files.isEmpty ? emptyText : "No matches for \"\(fileSearch)\".")
+                    .font(.footnote).foregroundStyle(Color.secondary)
                     .multilineTextAlignment(.center).padding()
             }
             ScrollView {
                 LazyVStack(spacing: 6) {
-                    ForEach(files) { f in
+                    ForEach(filtered) { f in
                         Button { onPick(f) } label: {
                             HStack {
                                 Text(f.name).lineLimit(1)
@@ -577,15 +962,34 @@ struct PluginView: View {
     }
 
     private var presetPickerContent: some View {
-        let electric = PresetStore.factory.filter { $0.category == "electric" }
-        let acoustic = PresetStore.factory.filter { $0.category == "acoustic" }
-        let fx = PresetStore.factory.filter { $0.category == "fx" }
+        let q = presetSearch.trimmingCharacters(in: .whitespaces).lowercased()
+        let match: (RigPreset) -> Bool = { p in
+            q.isEmpty || p.name.lowercased().contains(q) || (p.summary?.lowercased().contains(q) ?? false)
+        }
+        let userList = model.userPresets.filter(match)
+        let electric = PresetStore.factory.filter { $0.category == "electric" && match($0) }
+        let acoustic = PresetStore.factory.filter { $0.category == "acoustic" && match($0) }
+        let fx = PresetStore.factory.filter { $0.category == "fx" && match($0) }
 
         return VStack(spacing: 8) {
-            HStack {
+            HStack(spacing: 10) {
                 Text("Rig Presets").font(.headline)
                 Spacer()
-                Button("Done") { model.modal = .none }
+                Button {
+                    if let url = model.exportPresetsURL() {
+                        shareItem = ShareFileItem(url: url)
+                    }
+                } label: {
+                    Image(systemName: "square.and.arrow.up").font(.subheadline)
+                }
+                if let importPresets = model.importPresetsAction {
+                    Button {
+                        importPresets()
+                    } label: {
+                        Image(systemName: "square.and.arrow.down").font(.subheadline)
+                    }
+                }
+                Button("Done") { model.closeModal() }
             }
             HStack(spacing: 6) {
                 TextField("Save current rig as…", text: $newPresetName)
@@ -599,13 +1003,14 @@ struct PluginView: View {
                 .disabled(newPresetName.trimmingCharacters(in: .whitespaces).isEmpty)
             }
 
+            searchField(placeholder: "Search presets…", text: $presetSearch)
             SegmentBar(options: ["All", "Electric", "Acoustic", "FX", "Saved"], selection: $presetFilter)
 
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 6) {
-                    if (presetFilter == 0 || presetFilter == 4) && !model.userPresets.isEmpty {
+                    if (presetFilter == 0 || presetFilter == 4) && !userList.isEmpty {
                         presetSectionHeader("SAVED RIGS")
-                        ForEach(model.userPresets) { p in
+                        ForEach(userList) { p in
                             HStack {
                                 presetRow(p)
                                 Button {
@@ -618,12 +1023,12 @@ struct PluginView: View {
                             .padding(10).background(Theme.card, in: RoundedRectangle(cornerRadius: 10))
                         }
                     } else if presetFilter == 4 {
-                        Text("No saved rigs yet. Enter a name above and tap Save.")
+                        Text(q.isEmpty ? "No saved rigs yet. Enter a name above and tap Save." : "No matching saved rigs.")
                             .font(.footnote).foregroundStyle(Color.secondary)
                             .frame(maxWidth: .infinity).padding()
                     }
 
-                    if presetFilter == 0 || presetFilter == 1 {
+                    if (presetFilter == 0 || presetFilter == 1) && !electric.isEmpty {
                         presetSectionHeader("ELECTRIC")
                         ForEach(electric) { p in
                             presetRow(p)
@@ -631,7 +1036,7 @@ struct PluginView: View {
                         }
                     }
 
-                    if presetFilter == 0 || presetFilter == 2 {
+                    if (presetFilter == 0 || presetFilter == 2) && !acoustic.isEmpty {
                         presetSectionHeader("ACOUSTIC")
                         ForEach(acoustic) { p in
                             presetRow(p)
@@ -639,7 +1044,7 @@ struct PluginView: View {
                         }
                     }
 
-                    if presetFilter == 0 || presetFilter == 3 {
+                    if (presetFilter == 0 || presetFilter == 3) && !fx.isEmpty {
                         presetSectionHeader("AMBIENT / FX")
                         ForEach(fx) { p in
                             presetRow(p)
@@ -649,6 +1054,23 @@ struct PluginView: View {
                 }
             }
         }
+    }
+
+    private func searchField(placeholder: String, text: Binding<String>) -> some View {
+        HStack(spacing: 6) {
+            Image(systemName: "magnifyingglass").font(.caption).foregroundStyle(.secondary)
+            TextField(placeholder, text: text)
+                .font(.system(size: 13))
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+            if !text.wrappedValue.isEmpty {
+                Button { text.wrappedValue = "" } label: {
+                    Image(systemName: "xmark.circle.fill").font(.caption).foregroundStyle(.secondary)
+                }.buttonStyle(.plain)
+            }
+        }
+        .padding(.horizontal, 10).padding(.vertical, 7)
+        .background(Color.black.opacity(0.28), in: RoundedRectangle(cornerRadius: 8))
     }
 
     private func presetSectionHeader(_ title: String) -> some View {

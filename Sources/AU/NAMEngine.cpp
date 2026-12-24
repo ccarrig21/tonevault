@@ -37,6 +37,9 @@ struct Engine {
     std::mutex irMtx;
     std::unique_ptr<tv::IRConvolver> ir;
 
+    std::mutex irBMtx;
+    std::unique_ptr<tv::IRConvolver> irB;
+
     double sr = 48000.0;
     int maxFrames = 1024;
 
@@ -52,6 +55,7 @@ struct Engine {
     // DSP units
     tv::Biquad eqLo, eqMid, eqHi;
     tv::Biquad cabHP, cabLP;
+    tv::Biquad cabHPR, cabLPR;
     float gateEnv = 0.0f, gateGain = 1.0f;
     tv::SpectralDenoiser denoise;
     bool denoiseWasActive = false;
@@ -65,6 +69,8 @@ struct Engine {
     tv::AutoWah wah;
     tv::LoFiTape lofi;
     tv::StereoWidener stereo;
+    tv::ChromaticTuner tuner;
+    tv::PhraseLooper looper;
 
     // Clickless stop/start fade & tail reset
     std::atomic<bool> resetRequested{false};
@@ -91,7 +97,9 @@ struct Engine {
             0, 100, 50, 5500,                      // 59..62 octave
             0, 55, 65, 70, 80,                     // 63..67 auto-wah
             25, 0, 35, 5200, 60,                   // 68..72 lo-fi tape
-            1, 100                                 // 73..74 stereo mode & width
+            1, 100,                                // 73..74 stereo mode & width
+            0, 0, 0,                               // 75..77 dual-IR blend, dry, spread
+            120, 0                                 // 78..79 tempo BPM & delay sync
         };
         for (int i = 0; i < TVParamCount; ++i) p[i].store(defs[i], std::memory_order_relaxed);
     }
@@ -104,8 +112,12 @@ void updateEQ(Engine *e) {
 }
 
 void updateCabFilters(Engine *e) {
-    e->cabHP.set(4, e->sr, e->p[TVParamCabLoCut].load(std::memory_order_relaxed), 0.0, 0.707);
-    e->cabLP.set(3, e->sr, e->p[TVParamCabHiCut].load(std::memory_order_relaxed), 0.0, 0.707);
+    const double lo = e->p[TVParamCabLoCut].load(std::memory_order_relaxed);
+    const double hi = e->p[TVParamCabHiCut].load(std::memory_order_relaxed);
+    e->cabHP.set(4, e->sr, lo, 0.0, 0.707);
+    e->cabLP.set(3, e->sr, hi, 0.0, 0.707);
+    e->cabHPR.set(4, e->sr, lo, 0.0, 0.707);
+    e->cabLPR.set(3, e->sr, hi, 0.0, 0.707);
 }
 
 void processGate(Engine *e, float *L, float *R, int n) {
@@ -148,15 +160,53 @@ void processAmp(Engine *e, float *L, float *R, int n) {
 
 void processCab(Engine *e, float *L, float *R, int n) {
     const float lvl = tv::dbToLin(e->p[TVParamCabLevel].load(std::memory_order_relaxed));
-    std::unique_lock<std::mutex> lk(e->irMtx, std::try_to_lock);
-    const bool hasIR = lk.owns_lock() && e->ir != nullptr;
+    const float blend = std::clamp(e->p[TVParamCabBlend].load(std::memory_order_relaxed) * 0.01f, 0.0f, 1.0f);
+    const float dryMix = std::clamp(e->p[TVParamCabDry].load(std::memory_order_relaxed) * 0.01f, 0.0f, 1.0f);
+    const float spread = std::clamp(e->p[TVParamCabSpread].load(std::memory_order_relaxed) * 0.01f, 0.0f, 1.0f);
+
+    std::unique_lock<std::mutex> lkA(e->irMtx, std::try_to_lock);
+    std::unique_lock<std::mutex> lkB(e->irBMtx, std::try_to_lock);
+    const bool hasA = lkA.owns_lock() && e->ir != nullptr;
+    const bool hasB = lkB.owns_lock() && e->irB != nullptr;
+    const bool dual = hasA && hasB;
+
+    // Equal-power crossfade between Slot A and Slot B
+    const float ang = blend * (tv::kPi * 0.5f);
+    const float gA = std::cos(ang);
+    const float gB = std::sin(ang);
+    // Stereo spread pans A -> L and B -> R with gentle centered makeup
+    const float comp = 1.0f + spread * (std::min(gA, gB) * 0.5857864f);
+    const float gAL = std::min(1.0f, gA * comp);
+    const float gBR = std::min(1.0f, gB * comp);
+    const float gAR = gA * (1.0f - spread);
+    const float gBL = gB * (1.0f - spread);
 
     for (int i = 0; i < n; ++i) {
-        float x = 0.5f * (L[i] + R[i]);
-        if (hasIR) x = e->ir->processSample(x);
-        x = e->cabLP.run(e->cabHP.run(x)) * lvl;
-        L[i] = x;
-        R[i] = x;
+        const float inL = L[i];
+        const float inR = R[i];
+        const float mono = 0.5f * (inL + inR);
+
+        float wL = mono, wR = mono;
+        if (dual) {
+            const float a = e->ir->processSample(mono);
+            const float b = e->irB->processSample(mono);
+            wL = a * gAL + b * gBL;
+            wR = a * gAR + b * gBR;
+        } else if (hasA) {
+            const float a = e->ir->processSample(mono);
+            wL = a;
+            wR = a;
+        } else if (hasB) {
+            const float b = e->irB->processSample(mono);
+            wL = b;
+            wR = b;
+        }
+
+        wL = e->cabLP.run(e->cabHP.run(wL));
+        wR = e->cabLPR.run(e->cabHPR.run(wR));
+
+        L[i] = (inL * dryMix + wL * (1.0f - dryMix)) * lvl;
+        R[i] = (inR * dryMix + wR * (1.0f - dryMix)) * lvl;
     }
 }
 
@@ -188,6 +238,7 @@ void NAMEnginePrepare(NAMEngineRef r, double sr, int maxFrames) {
 
     e->eqLo.reset(); e->eqMid.reset(); e->eqHi.reset();
     e->cabHP.reset(); e->cabLP.reset();
+    e->cabHPR.reset(); e->cabLPR.reset();
     e->gateEnv = 0.0f; e->gateGain = 1.0f;
 
     e->denoise.prepare(e->sr);
@@ -202,6 +253,8 @@ void NAMEnginePrepare(NAMEngineRef r, double sr, int maxFrames) {
     e->wah.prepare(e->sr);
     e->lofi.prepare(e->sr);
     e->stereo.prepare(e->sr);
+    e->tuner.prepare(e->sr);
+    e->looper.sr = e->sr;
     e->resetRequested.store(false, std::memory_order_relaxed);
     e->fadeTarget.store(1.0f, std::memory_order_relaxed);
     e->outFade = 0.0f; // Fade in smoothly over ~20ms on start
@@ -216,6 +269,10 @@ void NAMEnginePrepare(NAMEngineRef r, double sr, int maxFrames) {
     {
         std::lock_guard<std::mutex> g(e->irMtx);
         if (e->ir) e->ir->reset();
+    }
+    {
+        std::lock_guard<std::mutex> g(e->irBMtx);
+        if (e->irB) e->irB->reset();
     }
 }
 
@@ -268,6 +325,25 @@ bool NAMEngineLoadIR(NAMEngineRef r, const float *samples, int count) {
     }
 }
 
+bool NAMEngineLoadIRB(NAMEngineRef r, const float *samples, int count) {
+    auto *e = static_cast<Engine *>(r);
+    if (!samples || count <= 0) {
+        std::unique_ptr<tv::IRConvolver> empty;
+        std::lock_guard<std::mutex> g(e->irBMtx);
+        std::swap(e->irB, empty);
+        return true;
+    }
+    try {
+        auto conv = std::make_unique<tv::IRConvolver>();
+        conv->load(samples, count);
+        std::lock_guard<std::mutex> g(e->irBMtx);
+        std::swap(e->irB, conv);
+        return true;
+    } catch (...) {
+        return false;
+    }
+}
+
 void NAMEngineSetParam(NAMEngineRef r, int id, float v) {
     auto *e = static_cast<Engine *>(r);
     if (id < 0 || id >= TVParamCount) return;
@@ -311,6 +387,49 @@ void NAMEngineSetNoiseProfile(NAMEngineRef r, const float *bins, int count) {
     static_cast<Engine *>(r)->denoise.setProfile(bins, count);
 }
 
+void NAMEngineSetTunerEnabled(NAMEngineRef r, bool enabled, bool mute) {
+    static_cast<Engine *>(r)->tuner.setEnabled(enabled, mute);
+}
+
+void NAMEngineGetTunerState(NAMEngineRef r, float *outFreqHz, float *outClarity) {
+    auto *e = static_cast<Engine *>(r);
+    if (outFreqHz) *outFreqHz = e->tuner.freqHz.load(std::memory_order_relaxed);
+    if (outClarity) *outClarity = e->tuner.clarity.load(std::memory_order_relaxed);
+}
+
+void NAMEngineEnableLooper(NAMEngineRef r, double maxSeconds) {
+    auto *e = static_cast<Engine *>(r);
+    if (e->looper.maxFrames <= 0) {
+        e->looper.prepareStorage(e->sr, maxSeconds);
+    } else {
+        e->looper.sr = e->sr;
+    }
+}
+
+void NAMEngineLooperAction(NAMEngineRef r, int action) {
+    static_cast<Engine *>(r)->looper.triggerAction(action);
+}
+
+void NAMEngineLooperSetLevel(NAMEngineRef r, float level) {
+    static_cast<Engine *>(r)->looper.setLevel(level);
+}
+
+int NAMEngineGetLooperState(NAMEngineRef r) {
+    return static_cast<Engine *>(r)->looper.getState();
+}
+
+float NAMEngineGetLooperProgress(NAMEngineRef r) {
+    return static_cast<Engine *>(r)->looper.getProgress();
+}
+
+int NAMEngineGetLooperLength(NAMEngineRef r) {
+    return static_cast<Engine *>(r)->looper.getLength();
+}
+
+int NAMEngineCopyLooperAudio(NAMEngineRef r, float *outL, float *outR, int maxFrames) {
+    return static_cast<Engine *>(r)->looper.copyAudio(outL, outR, maxFrames);
+}
+
 void NAMEngineProcess(NAMEngineRef r, const float *in, float *oL, float *oR, int n) {
     NAMEngineProcessStereo(r, in, in, oL, oR, n);
 }
@@ -329,6 +448,8 @@ void NAMEngineProcessStereo(NAMEngineRef r, const float *inL, const float *inR, 
     if (e->resetRequested.exchange(false, std::memory_order_acquire)) {
         e->eqLo.reset(); e->eqMid.reset(); e->eqHi.reset();
         e->cabHP.reset(); e->cabLP.reset();
+        e->cabHPR.reset(); e->cabLPR.reset();
+        e->tuner.reset();
         e->gateEnv = 0.0f; e->gateGain = 1.0f;
         e->denoise.resetBuffers();
         e->denoiseWasActive = false;
@@ -372,6 +493,9 @@ void NAMEngineProcessStereo(NAMEngineRef r, const float *inL, const float *inR, 
 
     const float inG = tv::dbToLin(e->p[TVParamInput].load(std::memory_order_relaxed));
     const float outG = tv::dbToLin(e->p[TVParamOutput].load(std::memory_order_relaxed));
+
+    // Feed raw guitar input directly to tuner (pre-gate, pre-FX)
+    e->tuner.push(inL, inR, n);
 
     float *L = e->bufL.data();
     float *R = e->bufR.data();
@@ -446,14 +570,23 @@ void NAMEngineProcessStereo(NAMEngineRef r, const float *inL, const float *inR, 
                     e->p[TVParamModDepth].load(std::memory_order_relaxed),
                     e->p[TVParamModMix].load(std::memory_order_relaxed));
                 break;
-            case TVBlockDelay:
+            case TVBlockDelay: {
+                float delayMs = e->p[TVParamDelayTime].load(std::memory_order_relaxed);
+                const int syncDiv = (int)std::lround(e->p[TVParamDelaySync].load(std::memory_order_relaxed));
+                if (syncDiv > 0) {
+                    static constexpr float kMult[6] = { 0.0f, 2.0f, 1.0f, 0.75f, 0.5f, 0.25f };
+                    const float bpm = std::clamp(e->p[TVParamTempoBPM].load(std::memory_order_relaxed), 40.0f, 240.0f);
+                    const int idx = std::clamp(syncDiv, 1, 5);
+                    delayMs = std::clamp((60000.0f / bpm) * kMult[idx], 20.0f, 1200.0f);
+                }
                 e->delay.process(L, R, n,
                     (int)std::lround(e->p[TVParamDelayMode].load(std::memory_order_relaxed)),
-                    e->p[TVParamDelayTime].load(std::memory_order_relaxed),
+                    delayMs,
                     e->p[TVParamDelayFdbk].load(std::memory_order_relaxed),
                     e->p[TVParamDelayTone].load(std::memory_order_relaxed),
                     e->p[TVParamDelayMix].load(std::memory_order_relaxed));
                 break;
+            }
             case TVBlockReverb:
                 e->reverb.process(L, R, n,
                     (int)std::lround(e->p[TVParamRevMode].load(std::memory_order_relaxed)),
@@ -520,7 +653,11 @@ void NAMEngineProcessStereo(NAMEngineRef r, const float *inL, const float *inR, 
     const float stereoWidth = e->p[TVParamStereoWidth].load(std::memory_order_relaxed);
     e->stereo.process(L, R, n, stereoMode, stereoWidth);
 
-    const float fadeGoal = e->fadeTarget.load(std::memory_order_relaxed);
+    // Stereo phrase looper (zero-cost no-op in AUv3 extension)
+    e->looper.process(L, R, n);
+
+    const bool tunerMute = e->tuner.mute.load(std::memory_order_relaxed);
+    const float fadeGoal = (e->fadeTarget.load(std::memory_order_relaxed) < 0.5f || tunerMute) ? 0.0f : 1.0f;
     const float fadeStep = 1.0f / std::max(1.0f, 0.020f * (float)e->sr);
     float fade = e->outFade;
 

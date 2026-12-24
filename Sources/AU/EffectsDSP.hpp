@@ -1208,6 +1208,334 @@ struct StereoWidener {
 };
 
 // ============================================================================
+// Chromatic Guitar Tuner (YIN Pitch Detector, lock-free UI readout)
+// ============================================================================
+struct ChromaticTuner {
+    static constexpr int kWin = 1024;
+    static constexpr int kBuf = 2048;
+    double sr = 48000.0;
+    std::array<float, kBuf> ring{};
+    std::array<float, kBuf> work{};
+    std::array<float, 900> diff{};
+    int wp = 0;
+    int hopCount = 0;
+
+    std::atomic<bool> enabled{false};
+    std::atomic<bool> mute{false};
+    std::atomic<float> freqHz{0.0f};
+    std::atomic<float> clarity{0.0f};
+
+    void prepare(double s) {
+        sr = (s > 1000.0) ? s : 48000.0;
+        reset();
+    }
+
+    void reset() {
+        ring.fill(0.0f);
+        wp = 0;
+        hopCount = 0;
+        freqHz.store(0.0f, std::memory_order_relaxed);
+        clarity.store(0.0f, std::memory_order_relaxed);
+    }
+
+    void setEnabled(bool on, bool muteOut) {
+        enabled.store(on, std::memory_order_release);
+        mute.store(on && muteOut, std::memory_order_release);
+        if (!on) {
+            freqHz.store(0.0f, std::memory_order_relaxed);
+            clarity.store(0.0f, std::memory_order_relaxed);
+        }
+    }
+
+    void push(const float *L, const float *R, int n) {
+        if (!enabled.load(std::memory_order_acquire)) return;
+        for (int i = 0; i < n; ++i) {
+            ring[wp] = 0.5f * (L[i] + R[i]);
+            wp = (wp + 1) & (kBuf - 1);
+            if (++hopCount >= 512) {
+                hopCount = 0;
+                detect();
+            }
+        }
+    }
+
+    void detect() {
+        const int maxLag = std::clamp((int)(sr / 62.0), 64, (int)diff.size() - 2);
+        const int minLag = std::clamp((int)(sr / 1200.0), 8, maxLag - 4);
+        const int span = std::min(kBuf, kWin + maxLag + 4);
+        const int start = (wp - span + kBuf) & (kBuf - 1);
+
+        double rmsSum = 0.0;
+        for (int i = 0; i < span; ++i) {
+            float x = ring[(start + i) & (kBuf - 1)];
+            work[i] = x;
+            if (i < kWin) rmsSum += (double)x * (double)x;
+        }
+        const float rms = (float)std::sqrt(rmsSum / (double)kWin);
+        if (rms < 0.008f) {
+            clarity.store(0.0f, std::memory_order_relaxed);
+            return;
+        }
+
+        // YIN difference function + Cumulative Mean Normalized Difference (CMNDF)
+        diff[0] = 1.0f;
+        float running = 0.0f;
+        for (int tau = 1; tau <= maxLag; ++tau) {
+            float d = 0.0f;
+            for (int j = 0; j < kWin; ++j) {
+                float delta = work[j] - work[j + tau];
+                d += delta * delta;
+            }
+            running += d;
+            diff[tau] = (running > 1e-8f) ? (d * (float)tau / running) : 1.0f;
+        }
+
+        // Find first local minimum below threshold
+        int bestTau = -1;
+        constexpr float thr = 0.16f;
+        for (int tau = minLag; tau < maxLag; ++tau) {
+            if (diff[tau] < thr) {
+                while (tau + 1 < maxLag && diff[tau + 1] < diff[tau]) ++tau;
+                bestTau = tau;
+                break;
+            }
+        }
+        if (bestTau < 0) {
+            // Fall back to global min if clear enough
+            float minVal = 1.0f;
+            for (int tau = minLag; tau < maxLag; ++tau) {
+                if (diff[tau] < minVal) { minVal = diff[tau]; bestTau = tau; }
+            }
+            if (minVal > 0.35f) {
+                clarity.store(0.0f, std::memory_order_relaxed);
+                return;
+            }
+        }
+
+        // Parabolic interpolation for sub-cent precision
+        float tauEst = (float)bestTau;
+        if (bestTau > minLag && bestTau < maxLag - 1) {
+            float s0 = diff[bestTau - 1];
+            float s1 = diff[bestTau];
+            float s2 = diff[bestTau + 1];
+            float denom = 2.0f * (2.0f * s1 - s2 - s0);
+            if (std::fabs(denom) > 1e-6f) {
+                tauEst += std::clamp((s2 - s0) / denom, -0.5f, 0.5f);
+            }
+        }
+
+        const float f = (float)sr / std::max(1.0f, tauEst);
+        const float conf = std::clamp(1.0f - diff[bestTau], 0.0f, 1.0f);
+        if (f >= 55.0f && f <= 1250.0f && conf > 0.6f) {
+            freqHz.store(f, std::memory_order_relaxed);
+            clarity.store(conf, std::memory_order_relaxed);
+        }
+    }
+};
+
+// ============================================================================
+// Stereo Phrase Looper (standalone app only; 0 RAM when not prepared)
+// States: 0 = Empty, 1 = Recording, 2 = Playing, 3 = Overdubbing, 4 = Stopped
+// Actions: 0 = SmartCycle(Rec->Play->Overdub->Play), 1 = Stop, 2 = Clear, 3 = Undo, 4 = Play
+// ============================================================================
+struct PhraseLooper {
+    double sr = 48000.0;
+    std::vector<float> bufL, bufR, undoL, undoR;
+    int maxFrames = 0;
+    int loopLen = 0;
+    int undoLen = 0;
+    int playPos = 0;
+    bool hasUndo = false;
+    int state = 0;
+
+    std::atomic<int> pendingAction{-1};
+    std::atomic<float> level{0.85f};
+    std::atomic<int> pubState{0};
+    std::atomic<float> pubProgress{0.0f};
+    std::atomic<int> pubLength{0};
+    std::mutex exportMtx;
+
+    void prepareStorage(double s, double maxSeconds = 40.0) {
+        sr = (s > 1000.0) ? s : 48000.0;
+        const int want = std::max(1, (int)(sr * maxSeconds));
+        std::lock_guard<std::mutex> lk(exportMtx);
+        if (want != maxFrames) {
+            maxFrames = want;
+            bufL.assign(maxFrames, 0.0f);
+            bufR.assign(maxFrames, 0.0f);
+            undoL.assign(maxFrames, 0.0f);
+            undoR.assign(maxFrames, 0.0f);
+        } else {
+            std::fill(bufL.begin(), bufL.end(), 0.0f);
+            std::fill(bufR.begin(), bufR.end(), 0.0f);
+            std::fill(undoL.begin(), undoL.end(), 0.0f);
+            std::fill(undoR.begin(), undoR.end(), 0.0f);
+        }
+        clearInternal();
+    }
+
+    void triggerAction(int action) {
+        pendingAction.store(action, std::memory_order_release);
+    }
+
+    void setLevel(float v) {
+        level.store(std::clamp(v, 0.0f, 1.5f), std::memory_order_relaxed);
+    }
+
+    int getState() const { return pubState.load(std::memory_order_relaxed); }
+    float getProgress() const { return pubProgress.load(std::memory_order_relaxed); }
+    int getLength() const { return pubLength.load(std::memory_order_relaxed); }
+
+    int copyAudio(float *outL, float *outR, int maxOut) {
+        std::lock_guard<std::mutex> lk(exportMtx);
+        int n = std::min(loopLen, maxOut);
+        if (n <= 0 || !outL || !outR) return 0;
+        std::memcpy(outL, bufL.data(), n * sizeof(float));
+        std::memcpy(outR, bufR.data(), n * sizeof(float));
+        return n;
+    }
+
+    void clearInternal() {
+        loopLen = 0;
+        undoLen = 0;
+        playPos = 0;
+        hasUndo = false;
+        state = 0;
+        pubState.store(0, std::memory_order_relaxed);
+        pubProgress.store(0.0f, std::memory_order_relaxed);
+        pubLength.store(0, std::memory_order_relaxed);
+    }
+
+    void snapshotForUndo() {
+        if (loopLen <= 0 || maxFrames <= 0) return;
+        std::unique_lock<std::mutex> lk(exportMtx, std::try_to_lock);
+        if (!lk.owns_lock()) return;
+        std::memcpy(undoL.data(), bufL.data(), loopLen * sizeof(float));
+        std::memcpy(undoR.data(), bufR.data(), loopLen * sizeof(float));
+        undoLen = loopLen;
+        hasUndo = true;
+    }
+
+    void applyAction(int act) {
+        if (maxFrames <= 0) return;
+        if (act == 2) { // Clear
+            clearInternal();
+            return;
+        }
+        if (act == 3) { // Undo / Redo toggle
+            if (!hasUndo || undoLen <= 0) return;
+            std::unique_lock<std::mutex> lk(exportMtx, std::try_to_lock);
+            if (!lk.owns_lock()) return;
+            bufL.swap(undoL);
+            bufR.swap(undoR);
+            std::swap(loopLen, undoLen);
+            if (playPos >= loopLen) playPos = 0;
+            pubLength.store(loopLen, std::memory_order_relaxed);
+            return;
+        }
+        if (act == 1) { // Stop
+            if (state == 1 && playPos > 256) {
+                loopLen = playPos;
+                playPos = 0;
+                state = 4;
+                pubLength.store(loopLen, std::memory_order_relaxed);
+            } else if (state == 2 || state == 3) {
+                playPos = 0;
+                state = 4;
+            }
+            pubState.store(state, std::memory_order_relaxed);
+            pubProgress.store(0.0f, std::memory_order_relaxed);
+            return;
+        }
+        if (act == 4) { // Play
+            if (loopLen > 0) {
+                if (playPos >= loopLen) playPos = 0;
+                state = 2;
+                pubState.store(state, std::memory_order_relaxed);
+            }
+            return;
+        }
+        // Smart Cycle (0)
+        if (state == 0) {
+            playPos = 0;
+            loopLen = 0;
+            hasUndo = false;
+            state = 1; // Recording
+        } else if (state == 1) {
+            if (playPos > 256) {
+                loopLen = playPos;
+                // Gentle edge fade to keep loop seam clickless
+                const int fade = std::min(128, loopLen / 4);
+                for (int i = 0; i < fade; ++i) {
+                    float w = (float)i / (float)fade;
+                    bufL[i] *= w;
+                    bufR[i] *= w;
+                    bufL[loopLen - 1 - i] *= w;
+                    bufR[loopLen - 1 - i] *= w;
+                }
+                playPos = 0;
+                state = 2; // Playing
+                pubLength.store(loopLen, std::memory_order_relaxed);
+            } else {
+                clearInternal();
+            }
+        } else if (state == 2) {
+            snapshotForUndo();
+            state = 3; // Overdubbing
+        } else if (state == 3) {
+            state = 2; // Back to Playing
+        } else if (state == 4 && loopLen > 0) {
+            playPos = 0;
+            state = 2; // Resume Playing
+        }
+        pubState.store(state, std::memory_order_relaxed);
+    }
+
+    void process(float *L, float *R, int n) {
+        if (maxFrames <= 0) return;
+        int act = pendingAction.exchange(-1, std::memory_order_acquire);
+        if (act >= 0) applyAction(act);
+        if (state == 0 || state == 4) return;
+
+        const float lvl = level.load(std::memory_order_relaxed);
+        for (int i = 0; i < n; ++i) {
+            float inL = L[i], inR = R[i];
+            if (state == 1) { // Recording first pass
+                if (playPos < maxFrames) {
+                    bufL[playPos] = inL;
+                    bufR[playPos] = inR;
+                    ++playPos;
+                } else {
+                    // Hit max length -> wrap cleanly to playing
+                    loopLen = maxFrames;
+                    playPos = 0;
+                    state = 2;
+                    pubState.store(state, std::memory_order_relaxed);
+                    pubLength.store(loopLen, std::memory_order_relaxed);
+                }
+            } else if (state == 2 && loopLen > 0) { // Playing
+                L[i] = inL + bufL[playPos] * lvl;
+                R[i] = inR + bufR[playPos] * lvl;
+                if (++playPos >= loopLen) playPos = 0;
+            } else if (state == 3 && loopLen > 0) { // Overdubbing
+                float prevL = bufL[playPos];
+                float prevR = bufR[playPos];
+                L[i] = inL + prevL * lvl;
+                R[i] = inR + prevR * lvl;
+                bufL[playPos] = 1.25f * fastTanh((prevL + inL) / 1.25f);
+                bufR[playPos] = 1.25f * fastTanh((prevR + inR) / 1.25f);
+                if (++playPos >= loopLen) playPos = 0;
+            }
+        }
+        if (state == 1) {
+            pubProgress.store((float)playPos / (float)std::max(1, maxFrames), std::memory_order_relaxed);
+        } else if (loopLen > 0) {
+            pubProgress.store((float)playPos / (float)loopLen, std::memory_order_relaxed);
+        }
+    }
+};
+
+// ============================================================================
 // Real-Time Spectral Wiener Denoiser (256-pt STFT, 75% overlap, ~5.3ms latency)
 // ============================================================================
 class SpectralDenoiser {

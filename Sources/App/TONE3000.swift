@@ -46,6 +46,24 @@ enum ToneSort: String, CaseIterable, Identifiable {
     }
 }
 
+enum ToneArch: String, CaseIterable, Identifiable {
+    case a2 = "2"
+    case a1 = "1"
+    case custom = "custom"
+    case all = "all"
+
+    var id: String { rawValue }
+    var label: String {
+        switch self {
+        case .a2: return "A2"
+        case .a1: return "A1"
+        case .custom: return "Custom"
+        case .all: return "All Arch"
+        }
+    }
+    var queryValue: String? { self == .all ? nil : rawValue }
+}
+
 enum ToneGear: String, CaseIterable, Identifiable {
     case all = "all"
     case ampCab = "amp-cab"
@@ -203,6 +221,7 @@ final class TONE3000: NSObject, ObservableObject, ASWebAuthenticationPresentatio
                 format: ToneFormat = .nam,
                 sort: ToneSort = .trending,
                 gear: ToneGear = .all,
+                arch: ToneArch = .a2,
                 page: Int = 1) async throws -> ToneSearchPage {
         var q: [URLQueryItem] = [
             .init(name: "page", value: "\(page)"),
@@ -210,6 +229,7 @@ final class TONE3000: NSObject, ObservableObject, ASWebAuthenticationPresentatio
             .init(name: "sort", value: sort.rawValue),
         ]
         if let f = format.queryValue { q.append(.init(name: "format", value: f)) }
+        if format != .ir, let a = arch.queryValue { q.append(.init(name: "architecture", value: a)) }
         if let g = gear.queryValue { q.append(.init(name: "gears", value: g)) }
         if !query.isEmpty { q.append(.init(name: "query", value: query)) }
 

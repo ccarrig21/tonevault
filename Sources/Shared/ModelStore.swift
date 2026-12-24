@@ -85,6 +85,7 @@ struct RigPreset: Identifiable, Codable, Hashable {
     let params: [Int: Float]
     let modelName: String?
     let irName: String?
+    let irBName: String?
 
     init(name: String,
          isFactory: Bool,
@@ -93,7 +94,8 @@ struct RigPreset: Identifiable, Codable, Hashable {
          chainOrder: [Int],
          params: [Int: Float],
          modelName: String? = nil,
-         irName: String? = nil) {
+         irName: String? = nil,
+         irBName: String? = nil) {
         self.name = name
         self.isFactory = isFactory
         self.category = category
@@ -102,6 +104,7 @@ struct RigPreset: Identifiable, Codable, Hashable {
         self.params = params
         self.modelName = modelName
         self.irName = irName
+        self.irBName = irBName
     }
 }
 
@@ -616,5 +619,28 @@ enum PresetStore {
     static func delete(named name: String) {
         let safe = ModelStore.sanitize(name)
         try? FileManager.default.removeItem(at: dir.appendingPathComponent(safe + ".json"))
+    }
+
+    static func exportJSON(_ presets: [RigPreset]) -> Data? {
+        let enc = JSONEncoder()
+        enc.outputFormatting = [.prettyPrinted, .sortedKeys]
+        return try? enc.encode(presets)
+    }
+
+    static func importJSON(_ data: Data) -> [RigPreset] {
+        let dec = JSONDecoder()
+        if let list = try? dec.decode([RigPreset].self, from: data) {
+            return list.map {
+                RigPreset(name: $0.name, isFactory: false, category: $0.category ?? "user",
+                          summary: $0.summary, chainOrder: $0.chainOrder, params: $0.params,
+                          modelName: $0.modelName, irName: $0.irName, irBName: $0.irBName)
+            }
+        }
+        if let single = try? dec.decode(RigPreset.self, from: data) {
+            return [RigPreset(name: single.name, isFactory: false, category: single.category ?? "user",
+                              summary: single.summary, chainOrder: single.chainOrder, params: single.params,
+                              modelName: single.modelName, irName: single.irName, irBName: single.irBName)]
+        }
+        return []
     }
 }

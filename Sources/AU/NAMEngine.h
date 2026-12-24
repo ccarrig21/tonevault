@@ -114,7 +114,16 @@ enum {
     TVParamStereoMode = 73,  /* 0: Mono, 1: Stereo, 2: Wide */
     TVParamStereoWidth = 74, /* 0..200 % */
 
-    TVParamCount = 75
+    /* Dual-IR Cab & Wet/Dry Blend */
+    TVParamCabBlend = 75,  /* 0..100 % (A <-> B) */
+    TVParamCabDry = 76,    /* 0..100 % (dry blend for piezo + body IR) */
+    TVParamCabSpread = 77, /* 0..100 % (stereo pan A=L, B=R) */
+
+    /* Tempo & Delay Note-Division Sync */
+    TVParamTempoBPM = 78,  /* 40..240 BPM */
+    TVParamDelaySync = 79, /* 0: Free, 1: 1/2, 2: 1/4, 3: 1/8D, 4: 1/8, 5: 1/16 */
+
+    TVParamCount = 80
 };
 
 /* Block IDs for chain ordering */
@@ -142,6 +151,7 @@ void NAMEngineReset(NAMEngineRef);
 void NAMEngineSetOutputFade(NAMEngineRef, bool muted);
 bool NAMEngineLoadModel(NAMEngineRef, const char *path);
 bool NAMEngineLoadIR(NAMEngineRef, const float *samples, int count);
+bool NAMEngineLoadIRB(NAMEngineRef, const float *samples, int count);
 void NAMEngineSetParam(NAMEngineRef, int id, float value);
 void NAMEngineSetChainOrder(NAMEngineRef, const int *order, int count);
 void NAMEngineProcess(NAMEngineRef, const float *in, float *outL, float *outR, int frames);
@@ -154,6 +164,19 @@ int NAMEngineGetNoiseLearnState(NAMEngineRef);     /* 0: empty, 1: learning, 2: 
 float NAMEngineGetNoiseLearnProgress(NAMEngineRef); /* 0.0 .. 1.0 */
 int NAMEngineGetNoiseProfile(NAMEngineRef, float *outBins, int maxBins);
 void NAMEngineSetNoiseProfile(NAMEngineRef, const float *bins, int count);
+
+/* Chromatic Tuner controls */
+void NAMEngineSetTunerEnabled(NAMEngineRef, bool enabled, bool mute);
+void NAMEngineGetTunerState(NAMEngineRef, float *outFreqHz, float *outClarity);
+
+/* Stereo Phrase Looper controls (standalone allocates storage; AUv3 uses 0 RAM) */
+void NAMEngineEnableLooper(NAMEngineRef, double maxSeconds);
+void NAMEngineLooperAction(NAMEngineRef, int action); /* 0:cycle, 1:stop, 2:clear, 3:undo, 4:play */
+void NAMEngineLooperSetLevel(NAMEngineRef, float level);
+int NAMEngineGetLooperState(NAMEngineRef);
+float NAMEngineGetLooperProgress(NAMEngineRef);
+int NAMEngineGetLooperLength(NAMEngineRef);
+int NAMEngineCopyLooperAudio(NAMEngineRef, float *outL, float *outR, int maxFrames);
 
 #ifdef __cplusplus
 }

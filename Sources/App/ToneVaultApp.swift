@@ -47,6 +47,7 @@ struct BrowseView: View {
     @State private var formatIndex = 0 // 0: NAM, 1: IR, 2: All
     @State private var sort: ToneSort = .trending
     @State private var gear: ToneGear = .all
+    @State private var arch: ToneArch = .a2
     @State private var tones: [Tone] = []
     @State private var page = 1
     @State private var totalPages = 1
@@ -150,6 +151,7 @@ struct BrowseView: View {
             .onChange(of: formatIndex) { _ in Task { await run(reset: true) } }
             .onChange(of: sort) { _ in Task { await run(reset: true) } }
             .onChange(of: gear) { _ in Task { await run(reset: true) } }
+            .onChange(of: arch) { _ in Task { await run(reset: true) } }
             .navigationDestination(for: Tone.self) { ToneDetailView(tone: $0) }
             .task { if api.signedIn && tones.isEmpty { await run(reset: true) } }
         }
@@ -158,56 +160,82 @@ struct BrowseView: View {
     private var filterBar: some View {
         VStack(spacing: 8) {
             SegmentBar(options: ToneFormat.allCases.map(\.label), selection: $formatIndex)
-            HStack(spacing: 8) {
-                Menu {
-                    ForEach(ToneSort.allCases) { opt in
-                        Button {
-                            sort = opt
-                        } label: {
-                            if sort == opt {
-                                Label(opt.label, systemImage: "checkmark")
-                            } else {
-                                Label(opt.label, systemImage: opt.icon)
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    Menu {
+                        ForEach(ToneSort.allCases) { opt in
+                            Button {
+                                sort = opt
+                            } label: {
+                                if sort == opt {
+                                    Label(opt.label, systemImage: "checkmark")
+                                } else {
+                                    Label(opt.label, systemImage: opt.icon)
+                                }
                             }
                         }
+                    } label: {
+                        HStack(spacing: 5) {
+                            Image(systemName: sort.icon).font(.caption2).foregroundStyle(Theme.accent)
+                            Text(sort.label).font(.system(size: 12, weight: .semibold, design: .rounded))
+                            Image(systemName: "chevron.down").font(.system(size: 9)).foregroundStyle(.secondary)
+                        }
+                        .padding(.horizontal, 11).padding(.vertical, 6)
+                        .background(Theme.card, in: Capsule())
+                        .overlay(Capsule().stroke(Color.white.opacity(0.1)))
+                        .foregroundStyle(.white)
                     }
-                } label: {
-                    HStack(spacing: 5) {
-                        Image(systemName: sort.icon).font(.caption2).foregroundStyle(Theme.accent)
-                        Text(sort.label).font(.system(size: 12, weight: .semibold, design: .rounded))
-                        Image(systemName: "chevron.down").font(.system(size: 9)).foregroundStyle(.secondary)
-                    }
-                    .padding(.horizontal, 11).padding(.vertical, 6)
-                    .background(Theme.card, in: Capsule())
-                    .overlay(Capsule().stroke(Color.white.opacity(0.1)))
-                    .foregroundStyle(.white)
-                }
 
-                Menu {
-                    ForEach(ToneGear.allCases) { opt in
-                        Button {
-                            gear = opt
-                        } label: {
-                            if gear == opt {
-                                Label(opt.label, systemImage: "checkmark")
-                            } else {
-                                Text(opt.label)
+                    Menu {
+                        ForEach(ToneGear.allCases) { opt in
+                            Button {
+                                gear = opt
+                            } label: {
+                                if gear == opt {
+                                    Label(opt.label, systemImage: "checkmark")
+                                } else {
+                                    Text(opt.label)
+                                }
                             }
                         }
+                    } label: {
+                        HStack(spacing: 5) {
+                            Image(systemName: "guitars").font(.caption2).foregroundStyle(gear == .all ? Color.secondary : Theme.accent)
+                            Text(gear.label).font(.system(size: 12, weight: .semibold, design: .rounded))
+                            Image(systemName: "chevron.down").font(.system(size: 9)).foregroundStyle(.secondary)
+                        }
+                        .padding(.horizontal, 11).padding(.vertical, 6)
+                        .background(Theme.card, in: Capsule())
+                        .overlay(Capsule().stroke(Color.white.opacity(0.1)))
+                        .foregroundStyle(.white)
                     }
-                } label: {
-                    HStack(spacing: 5) {
-                        Image(systemName: "guitars").font(.caption2).foregroundStyle(gear == .all ? Color.secondary : Theme.accent)
-                        Text(gear.label).font(.system(size: 12, weight: .semibold, design: .rounded))
-                        Image(systemName: "chevron.down").font(.system(size: 9)).foregroundStyle(.secondary)
-                    }
-                    .padding(.horizontal, 11).padding(.vertical, 6)
-                    .background(Theme.card, in: Capsule())
-                    .overlay(Capsule().stroke(Color.white.opacity(0.1)))
-                    .foregroundStyle(.white)
-                }
 
-                Spacer()
+                    if activeFormat != .ir {
+                        Menu {
+                            ForEach(ToneArch.allCases) { opt in
+                                Button {
+                                    arch = opt
+                                } label: {
+                                    if arch == opt {
+                                        Label(opt.label, systemImage: "checkmark")
+                                    } else {
+                                        Text(opt.label)
+                                    }
+                                }
+                            }
+                        } label: {
+                            HStack(spacing: 5) {
+                                Image(systemName: "cpu").font(.caption2).foregroundStyle(arch == .a2 ? Theme.accent : Color.secondary)
+                                Text(arch.label).font(.system(size: 12, weight: .semibold, design: .rounded))
+                                Image(systemName: "chevron.down").font(.system(size: 9)).foregroundStyle(.secondary)
+                            }
+                            .padding(.horizontal, 11).padding(.vertical, 6)
+                            .background(Theme.card, in: Capsule())
+                            .overlay(Capsule().stroke(Color.white.opacity(arch == .a2 ? 0.3 : 0.1)))
+                            .foregroundStyle(.white)
+                        }
+                    }
+                }
             }
         }
     }
@@ -224,7 +252,7 @@ struct BrowseView: View {
         busy = true
         error = nil
         do {
-            let res = try await api.search(q, format: activeFormat, sort: sort, gear: gear, page: targetPage)
+            let res = try await api.search(q, format: activeFormat, sort: sort, gear: gear, arch: arch, page: targetPage)
             guard myID == requestID else { return }
             if reset {
                 tones = res.tones
@@ -290,11 +318,16 @@ struct ToneDetailView: View {
 
 struct LibraryView: View {
     @State private var tab = 0 // 0 = Amps (.nam), 1 = Cab IRs (.wav)
+    @State private var search = ""
     @State private var models = ModelStore.list()
     @State private var irs = IRStore.list()
     @State private var showImporter = false
 
-    private var activeFiles: [ModelFile] { tab == 0 ? models : irs }
+    private var activeFiles: [ModelFile] {
+        let base = tab == 0 ? models : irs
+        let q = search.trimmingCharacters(in: .whitespaces).lowercased()
+        return q.isEmpty ? base : base.filter { $0.name.lowercased().contains(q) }
+    }
 
     var body: some View {
         NavigationStack {
@@ -306,9 +339,11 @@ struct LibraryView: View {
 
                     if activeFiles.isEmpty {
                         Spacer()
-                        Text(tab == 0
-                             ? "No amp models yet.\nDownload from Browse, tap +, or drop .nam files into\nFiles › On My iPhone › ToneVault › Models."
-                             : "No cabinet IRs yet.\nTap + to import .wav files, or drop them into\nFiles › On My iPhone › ToneVault › IRs.")
+                        Text(!search.trimmingCharacters(in: .whitespaces).isEmpty
+                             ? "No matches for \"\(search)\"."
+                             : (tab == 0
+                                ? "No amp models yet.\nDownload from Browse, tap +, or drop .nam files into\nFiles › On My iPhone › ToneVault › Models."
+                                : "No cabinet IRs yet.\nTap + to import .wav files, or drop them into\nFiles › On My iPhone › ToneVault › IRs."))
                             .multilineTextAlignment(.center).foregroundStyle(.secondary).padding()
                         Spacer()
                     } else {
@@ -332,6 +367,7 @@ struct LibraryView: View {
                 }
             }
             .navigationTitle("Library")
+            .searchable(text: $search, prompt: tab == 0 ? "Search models" : "Search IRs")
             .toolbar {
                 ToolbarItem(placement: .navigationBarTrailing) {
                     Button { showImporter = true } label: { Image(systemName: "plus") }

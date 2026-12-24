@@ -90,7 +90,7 @@ enum EffectBlock: Int, CaseIterable, Identifiable {
         case .wah:     return [64, 65, 66, 67]
         case .drive:   return [21, 22, 23]
         case .amp:     return [0, 2, 3, 4, 5]
-        case .cab:     return [25, 26, 27]
+        case .cab:     return [25, 26, 27, 75, 76, 77]
         case .eq:      return [51, 52, 53, 54, 55, 56, 57, 58]
         case .mod:     return [29, 30, 31]
         case .lofi:    return [68, 69, 70, 71, 72]
@@ -220,6 +220,13 @@ public final class ToneVaultAudioUnit: AUAudioUnit {
         // 73..74 Stereo Output Mode
         .init(name: "Stereo Mode", min: 0, max: 2, def: 1, unit: ""),
         .init(name: "Width", min: 0, max: 200, def: 100, unit: "%"),
+        // 75..77 Dual-IR Cab & Wet/Dry Blend
+        .init(name: "Blend", min: 0, max: 100, def: 0, unit: "%"),
+        .init(name: "Dry", min: 0, max: 100, def: 0, unit: "%"),
+        .init(name: "Spread", min: 0, max: 100, def: 0, unit: "%"),
+        // 78..79 Tempo & Delay Note-Division Sync
+        .init(name: "BPM", min: 40, max: 240, def: 120, unit: "BPM"),
+        .init(name: "Delay Sync", min: 0, max: 5, def: 0, unit: ""),
     ]
 
     private let engine: NAMEngineRef = NAMEngineCreate()
@@ -232,16 +239,21 @@ public final class ToneVaultAudioUnit: AUAudioUnit {
     private let loadQueue = DispatchQueue(label: "tonevault.load", qos: .userInitiated)
     private var activeSampleRate: Double = 48000.0
     private var loadedIRURL: URL?
+    private var loadedIRURLB: URL?
+    private var lastHostTempo: Float = 0
 
     // Lightweight metering & input channel select (0: Ch 1, 1: Ch 2, 2: Stereo L+R)
     var inputChannel: Int = 2
     private(set) var inputPeak: Float = 0
     private(set) var outputPeak: Float = 0
+    private var inputClipFlag: Bool = false
 
     private(set) var modelName: String?
     private(set) var irName: String?
+    private(set) var irBName: String?
     private(set) var presetName: String = "Default"
     private(set) var chainOrder: [Int] = ToneVaultAudioUnit.defaultChainOrder
+    var sampleRate: Double { activeSampleRate }
 
     public override init(componentDescription: AudioComponentDescription,
                          options: AudioComponentInstantiationOptions = []) throws {
@@ -287,8 +299,9 @@ public final class ToneVaultAudioUnit: AUAudioUnit {
         NAMEnginePrepare(engine, fmt.sampleRate, Int32(maximumFramesToRender))
         inScratch = AVAudioPCMBuffer(pcmFormat: inBuses[0].format, frameCapacity: maximumFramesToRender)
         outScratch = AVAudioPCMBuffer(pcmFormat: fmt, frameCapacity: maximumFramesToRender)
-        if srChanged, let irURL = loadedIRURL {
-            loadIR(url: irURL)
+        if srChanged {
+            if let irURL = loadedIRURL { loadIR(url: irURL) }
+            if let irURLB = loadedIRURLB { loadIRB(url: irURLB) }
         }
     }
 
@@ -296,6 +309,7 @@ public final class ToneVaultAudioUnit: AUAudioUnit {
         super.deallocateRenderResources()
         inScratch = nil; outScratch = nil
         inputPeak = 0; outputPeak = 0
+        inputClipFlag = false
     }
 
     public override var internalRenderBlock: AUInternalRenderBlock {
@@ -328,12 +342,25 @@ public final class ToneVaultAudioUnit: AUAudioUnit {
             let inR = (stereoIn ? inList[1].mData?.assumingMemoryBound(to: Float.self) : nil) ?? inL
             let r = out.count > 1 ? (out[1].mData?.assumingMemoryBound(to: Float.self) ?? l) : l
 
+            // Sync AUv3 host tempo (real-time safe atomic store)
+            if let ctx = self.musicalContextBlock {
+                var tempo: Double = 0
+                if ctx(&tempo, nil, nil, nil, nil, nil), tempo >= 40.0, tempo <= 240.0 {
+                    let t = Float(tempo)
+                    if abs(t - self.lastHostTempo) > 0.25 {
+                        self.lastHostTempo = t
+                        NAMEngineSetParam(eng, 78, t)
+                    }
+                }
+            }
+
             let n = Int(frames)
             var inMax: Float = 0
             for i in 0..<n {
                 let a = max(abs(inL[i]), abs(inR[i]))
                 if a > inMax { inMax = a }
             }
+            if inMax >= 0.99 { self.inputClipFlag = true }
             NAMEngineProcessStereo(eng, inL, inR, l, r, Int32(frames))
             var outMax: Float = 0
             for i in 0..<n {
@@ -344,6 +371,12 @@ public final class ToneVaultAudioUnit: AUAudioUnit {
             self.outputPeak = max(outMax, self.outputPeak * 0.85)
             return noErr
         }
+    }
+
+    func consumeInputClip() -> Bool {
+        let hit = inputClipFlag
+        inputClipFlag = false
+        return hit
     }
 
     // MARK: - Clickless Fade & Tail Reset
@@ -367,6 +400,53 @@ public final class ToneVaultAudioUnit: AUAudioUnit {
 
     func clearNoiseProfile() {
         NAMEngineClearNoiseProfile(engine)
+    }
+
+    // MARK: - Chromatic Tuner Controls
+    func setTuner(enabled: Bool, mute: Bool) {
+        NAMEngineSetTunerEnabled(engine, enabled, mute)
+    }
+
+    func tunerState() -> (freq: Float, clarity: Float) {
+        var f: Float = 0
+        var c: Float = 0
+        NAMEngineGetTunerState(engine, &f, &c)
+        return (f, c)
+    }
+
+    // MARK: - Stereo Phrase Looper (standalone app only)
+    var looperState: Int { Int(NAMEngineGetLooperState(engine)) }
+    var looperProgress: Float { NAMEngineGetLooperProgress(engine) }
+    var looperLength: Int { Int(NAMEngineGetLooperLength(engine)) }
+
+    func enableLooper(maxSeconds: Double = 30.0) {
+        NAMEngineEnableLooper(engine, maxSeconds)
+    }
+
+    func looperAction(_ action: Int) {
+        NAMEngineLooperAction(engine, Int32(action))
+    }
+
+    func setLooperLevel(_ level: Float) {
+        NAMEngineLooperSetLevel(engine, level)
+    }
+
+    func exportLoopAudio() -> (left: [Float], right: [Float])? {
+        let len = looperLength
+        guard len > 0 else { return nil }
+        var left = [Float](repeating: 0, count: len)
+        var right = [Float](repeating: 0, count: len)
+        let copied = left.withUnsafeMutableBufferPointer { lPtr in
+            right.withUnsafeMutableBufferPointer { rPtr in
+                Int(NAMEngineCopyLooperAudio(engine, lPtr.baseAddress, rPtr.baseAddress, Int32(len)))
+            }
+        }
+        guard copied > 0 else { return nil }
+        if copied < len {
+            left = Array(left.prefix(copied))
+            right = Array(right.prefix(copied))
+        }
+        return (left, right)
     }
 
     // MARK: - NAM Model Loading
@@ -406,6 +486,37 @@ public final class ToneVaultAudioUnit: AUAudioUnit {
                 if ok {
                     self.loadedIRURL = url
                     self.irName = url.deletingPathExtension().lastPathComponent
+                }
+                NotificationCenter.default.post(name: .toneVaultStateChanged, object: self)
+                completion?(ok)
+            }
+        }
+    }
+
+    func loadIRB(url: URL?, completion: ((Bool) -> Void)? = nil) {
+        let targetSR = activeSampleRate
+        loadQueue.async {
+            guard let url else {
+                _ = NAMEngineLoadIRB(self.engine, nil, 0)
+                DispatchQueue.main.async {
+                    self.loadedIRURLB = nil
+                    self.irBName = nil
+                    NotificationCenter.default.post(name: .toneVaultStateChanged, object: self)
+                    completion?(true)
+                }
+                return
+            }
+            guard let samples = Self.decodeIR(url: url, targetSampleRate: targetSR), !samples.isEmpty else {
+                DispatchQueue.main.async { completion?(false) }
+                return
+            }
+            let ok = samples.withUnsafeBufferPointer { ptr in
+                NAMEngineLoadIRB(self.engine, ptr.baseAddress, Int32(ptr.count))
+            }
+            DispatchQueue.main.async {
+                if ok {
+                    self.loadedIRURLB = url
+                    self.irBName = url.deletingPathExtension().lastPathComponent
                 }
                 NotificationCenter.default.post(name: .toneVaultStateChanged, object: self)
                 completion?(ok)
@@ -493,6 +604,7 @@ public final class ToneVaultAudioUnit: AUAudioUnit {
         }
         if let m = preset.modelName, let u = ModelStore.url(named: m) { loadModel(url: u) }
         if let i = preset.irName, let u = IRStore.url(named: i) { loadIR(url: u) }
+        if let b = preset.irBName, let u = IRStore.url(named: b) { loadIRB(url: u) }
         presetName = preset.name
         NotificationCenter.default.post(name: .toneVaultStateChanged, object: self)
     }
@@ -503,7 +615,7 @@ public final class ToneVaultAudioUnit: AUAudioUnit {
         presetName = name
         NotificationCenter.default.post(name: .toneVaultStateChanged, object: self)
         return RigPreset(name: name, isFactory: false, category: "user", summary: nil,
-                         chainOrder: chainOrder, params: map, modelName: modelName, irName: irName)
+                         chainOrder: chainOrder, params: map, modelName: modelName, irName: irName, irBName: irBName)
     }
 
     func exportNoiseProfile() -> Data? {
@@ -529,6 +641,7 @@ public final class ToneVaultAudioUnit: AUAudioUnit {
             var s = super.fullState ?? [:]
             if let n = modelName { s["modelName"] = n }
             if let ir = irName { s["irName"] = ir }
+            if let irB = irBName { s["irBName"] = irB }
             s["chainOrder"] = chainOrder
             s["presetName"] = presetName
             if let data = exportNoiseProfile() { s["noiseProfile"] = data }
@@ -540,6 +653,7 @@ public final class ToneVaultAudioUnit: AUAudioUnit {
             if let p = newValue?["presetName"] as? String { presetName = p }
             if let n = newValue?["modelName"] as? String, let u = ModelStore.url(named: n) { loadModel(url: u) }
             if let ir = newValue?["irName"] as? String, let u = IRStore.url(named: ir) { loadIR(url: u) }
+            if let irB = newValue?["irBName"] as? String, let u = IRStore.url(named: irB) { loadIRB(url: u) }
             if let data = newValue?["noiseProfile"] as? Data { importNoiseProfile(data) }
         }
     }

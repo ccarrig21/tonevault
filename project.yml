@@ -27,6 +27,7 @@ targets:
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.thund.tonevault
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         SWIFT_OBJC_BRIDGING_HEADER: Sources/AU/Bridging.h
         CLANG_CXX_LANGUAGE_STANDARD: gnu++17
         GCC_WARN_INHIBIT_ALL_WARNINGS: YES
